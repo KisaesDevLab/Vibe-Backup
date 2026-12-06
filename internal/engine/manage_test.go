@@ -322,6 +322,69 @@ func TestKeyOnlySwapRefusals(t *testing.T) {
 	}
 }
 
+// After a swap made the kit stale, the annual rotation and a start over
+// that keeps the bucket must print the CURRENT key, not the dead one.
+func TestClonedKitPrintsCurrentKey(t *testing.T) {
+	for _, via := range []string{"rotate", "start-over-keep"} {
+		f := newFakeB2(t)
+		f.setBucket("firm-bkt", true)
+		f.addKey("K1", "s1", "acct")
+		f.addKey("K2", "s2", "acct")
+		e := mgmtEngine(t, f)
+		setupExisting(t, e, "firm-bkt", "K1", "s1")
+		f.revoke("K1")
+		if res, err := e.ChangeB2Key(context.Background(), "K2", "s2", false); err != nil || !res.KitStale {
+			t.Fatalf("%s: swap: %+v %v", via, res, err)
+		}
+		var err error
+		if via == "rotate" {
+			err = e.Rotate(context.Background())
+		} else {
+			_, err = e.StartOver(context.Background(), StartOverInput{Confirm: StartOverPhrase, FirmName: "Firm", B2: B2Input{Mode: B2ModeKeep}})
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", via, err)
+		}
+		kd, _ := e.KitData()
+		if kd.RestoreKeyID != "K2" || kd.RestoreKey != "s2" {
+			t.Fatalf("%s: new kit must print the current key, got %q", via, kd.RestoreKeyID)
+		}
+		if err := e.ConfirmKit(e.Store.View().VerificationCode, nil); err != nil {
+			t.Fatal(err)
+		}
+		st := e.Store.View()
+		if g := ActiveGeneration(&st); g.KitStale || g.Number != 2 {
+			t.Fatalf("%s: fresh kit expected: %+v", via, g)
+		}
+	}
+}
+
+// Going straight to "new kit" with the same bucket and a new key (old key
+// revoked) must move the CURRENT generation to the new key as well.
+func TestNewKitSameBucketAlsoSwapsCurrentKey(t *testing.T) {
+	f := newFakeB2(t)
+	f.setBucket("firm-bkt", true)
+	f.addKey("K1", "s1", "acct")
+	f.addKey("K2", "s2", "acct")
+	e := mgmtEngine(t, f)
+	setupExisting(t, e, "firm-bkt", "K1", "s1")
+	f.revoke("K1")
+	if _, err := e.NewB2Generation(context.Background(), B2Input{Mode: B2ModeExisting, Bucket: "firm-bkt", KeyID: "K2", Key: "s2"}); err != nil {
+		t.Fatal(err)
+	}
+	_, remote, _ := e.Repos()
+	if remote.URL != "b2:firm-bkt:gen1" || remote.Env["B2_ACCOUNT_ID"] != "K2" {
+		t.Fatalf("pending period must back up gen 1 with the new key: %+v", remote)
+	}
+	if err := e.ConfirmKit(e.Store.View().VerificationCode, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, old, err := e.ReadRepos(1)
+	if err != nil || old.Env["B2_ACCOUNT_ID"] != "K2" || old.Env["B2_ACCOUNT_KEY"] != "s2" {
+		t.Fatalf("retired gen 1 must read with the working key: %+v %v", old, err)
+	}
+}
+
 // A pending (unconfirmed) kit that carries the replaced key is re-keyed
 // and gets a fresh activation code — an old printout can't be confirmed.
 func TestKeyOnlySwapRekeysPendingKit(t *testing.T) {

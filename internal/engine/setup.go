@@ -96,10 +96,11 @@ func genFromProvisioned(prov *b2.Provisioned) (state.Generation, state.GenSecret
 		return state.Generation{}, state.GenSecrets{}
 	}
 	return state.Generation{
-			B2Bucket:       prov.Bucket.Name,
-			B2AccountID:    prov.AccountID,
-			B2KeyID:        prov.ApplianceKey.KeyID,
-			B2KeyCanDelete: prov.DeleteCapable,
+			B2Bucket:         prov.Bucket.Name,
+			B2AccountID:      prov.AccountID,
+			B2KeyID:          prov.ApplianceKey.KeyID,
+			B2KeyCanDelete:   prov.DeleteCapable,
+			KitKeyIsWriteKey: prov.RestoreKey.KeyID == prov.ApplianceKey.KeyID,
 		}, state.GenSecrets{
 			B2AppKey:     prov.ApplianceKey.Key,
 			RestoreKeyID: prov.RestoreKey.KeyID,
@@ -265,7 +266,7 @@ func (e *Engine) Rotate(ctx context.Context) error {
 		if cur == nil {
 			return state.Generation{}, state.GenSecrets{}, fmt.Errorf("rotate: no active generation")
 		}
-		return cloneB2(cur), sec.Gen(cur.Number), nil
+		return cloneForNewKit(cur, sec.Gen(cur.Number))
 	}, false, nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "pending") {
@@ -280,12 +281,29 @@ func (e *Engine) Rotate(ctx context.Context) error {
 // cloneB2 copies a generation's B2 wiring (not its lifecycle fields).
 func cloneB2(g *state.Generation) state.Generation {
 	return state.Generation{
-		B2Bucket:       g.B2Bucket,
-		B2AccountID:    g.B2AccountID,
-		B2KeyID:        g.B2KeyID,
-		B2KeyCanDelete: g.B2KeyCanDelete,
-		B2Off:          g.B2Off,
+		B2Bucket:         g.B2Bucket,
+		B2AccountID:      g.B2AccountID,
+		B2KeyID:          g.B2KeyID,
+		B2KeyCanDelete:   g.B2KeyCanDelete,
+		B2Off:            g.B2Off,
+		KitKeyIsWriteKey: g.KitKeyIsWriteKey,
 	}
+}
+
+// cloneForNewKit prepares a new kit in the same bucket with the same keys
+// (annual rotation, start over "keep"). The new kit must print a key that
+// works TODAY: where the kit key is the write key (existing-bucket setups)
+// it prints the CURRENT write key, not one a swap replaced. A separate
+// read-only restore key that Backblaze has rejected can't be repaired by
+// cloning, so that is refused with the fix.
+func cloneForNewKit(cur *state.Generation, gs state.GenSecrets) (state.Generation, state.GenSecrets, error) {
+	g := cloneB2(cur)
+	if cur.HasB2() && cur.KitKeyIsWriteKey {
+		gs.RestoreKeyID, gs.RestoreKey = cur.B2KeyID, gs.B2AppKey
+	} else if cur.KitStale {
+		return state.Generation{}, state.GenSecrets{}, fmt.Errorf("the restore key printed on the current kit no longer works — issue the new kit with a working key (Backblaze B2 section → \"Issue a new Recovery Kit\")")
+	}
+	return g, gs, nil
 }
 
 // ExpireOldPassphrases drops passphrases AND B2 keys for generations

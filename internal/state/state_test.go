@@ -157,6 +157,26 @@ func TestMigrateSkipsExpiredAndLocalOnly(t *testing.T) {
 	}
 }
 
+// Existing-bucket setups printed the write key itself on the kit; the
+// migration records that so a cloned kit prints the current write key.
+func TestMigrateKitKeyIsWriteKey(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, legacyState, strings.Replace(legacySecrets, `"restoreKeyId": "R-legacy"`, `"restoreKeyId": "K-legacy"`, 1))
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.View().Generations[1].KitKeyIsWriteKey {
+		t.Fatal("kit key == write key must be recorded")
+	}
+	dir2 := t.TempDir()
+	writeFiles(t, dir2, legacyState, legacySecrets)
+	s2, _ := Open(dir2)
+	if s2.View().Generations[1].KitKeyIsWriteKey {
+		t.Fatal("a separate restore key must not be flagged")
+	}
+}
+
 func TestOpenFreshDirNoMigration(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := Open(dir); err != nil {

@@ -58,9 +58,12 @@ guarded start over. Decided entry in QUESTIONS.md; branch
   server-side typed confirmations); e2e extended and passing (start over
   local-only, backup while kit pending lands in gen 1, gen 2 after
   confirm, T0 restore from retired gen 1); image 33.7 MB.
-- **Not verified:** nothing touched live Backblaze. Upload/list probe
-  shapes follow backblaze.com/apidocs (checked 2026-12-06) but ran only
-  against fakes. The UI was syntax-checked, not clicked through.
+- **Not verified:** nothing touched live Backblaze. The write probe now
+  also gates first-time setup — check it on live B2 first: the docs
+  (read 2026-12-06) document v4 paths and accept POST+JSON; the v2 path
+  used here was not confirmed. The UI was syntax-checked, not clicked
+  through. Replacing a pending unconfirmed generation deliberately drops
+  its secrets (it never received a byte).
 
 ## 2026-08-30 (later) — Filer stripped; setup-field audit
 

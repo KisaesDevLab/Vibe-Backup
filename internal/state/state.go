@@ -64,6 +64,10 @@ type Generation struct {
 	// rejected by Backblaze (usually replaced/deleted) — the paper kit can
 	// no longer reach B2. Cleared only by issuing a new kit.
 	KitStale bool `json:"kitStale,omitempty"`
+	// KitKeyIsWriteKey: the kit prints the write key itself (existing-bucket
+	// setup: one firm-supplied key serves both). A new kit cloned from this
+	// generation prints the CURRENT write key.
+	KitKeyIsWriteKey bool `json:"kitKeyIsWriteKey,omitempty"`
 }
 
 // HasB2 reports whether this generation writes to / reads from B2.
@@ -259,6 +263,11 @@ func migrate(st *State, sec *Secrets) bool {
 			g.B2KeyID = st.LegacyB2KeyID
 			g.B2AccountID = st.LegacyB2AccountID
 			g.B2KeyCanDelete = st.LegacyB2KeyCanDelete
+			restoreID := sec.LegacyRestoreKeyID
+			if restoreID == "" {
+				restoreID = sec.Gen(g.Number).RestoreKeyID
+			}
+			g.KitKeyIsWriteKey = restoreID != "" && restoreID == g.B2KeyID
 		}
 		st.LegacyB2KeyID, st.LegacyB2AccountID, st.LegacyB2KeyCanDelete = "", "", false
 		changed = true

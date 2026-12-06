@@ -242,7 +242,7 @@ func (e *Engine) SetB2Enabled(on bool, confirm string) error {
 	}
 	if !gen.HasB2() {
 		if on {
-			return fmt.Errorf("this appliance has no Backblaze bucket yet — add one with \"Connect a different bucket or account\" (it issues a new Recovery Kit)")
+			return fmt.Errorf("this appliance has no Backblaze bucket yet — add one with \"Issue a new Recovery Kit\" in the Backblaze B2 section")
 		}
 		return nil
 	}
@@ -359,21 +359,36 @@ type KeyChangeResult struct {
 // six-word code, so a copy printed before the swap can't be confirmed.
 func (e *Engine) ChangeB2Key(ctx context.Context, keyID, key string, allowDelete bool) (*KeyChangeResult, error) {
 	st := e.Store.View()
-	sec := e.Store.SecretsView()
 	cur := activeGeneration(&st)
 	if cur == nil {
 		return nil, fmt.Errorf("backups are not active yet — finish setup first")
 	}
 	if !cur.HasB2() {
-		return nil, fmt.Errorf("this appliance has no Backblaze bucket — use \"Connect a different bucket or account\" to add one")
+		return nil, fmt.Errorf("this appliance has no Backblaze bucket — choose \"Issue a new Recovery Kit\" to add one")
 	}
 	prov, err := e.resolveB2(ctx, B2Input{Mode: B2ModeExisting, Bucket: cur.B2Bucket, KeyID: keyID, Key: key, AllowDelete: allowDelete}, st.FirmName)
 	if err != nil {
 		return nil, err
 	}
 	if cur.B2AccountID != "" && prov.AccountID != cur.B2AccountID {
-		return nil, fmt.Errorf("that key belongs to a different Backblaze account — moving accounts needs a new Recovery Kit; use \"Connect a different bucket or account\"")
+		return nil, fmt.Errorf("that key belongs to a different Backblaze account — moving accounts needs a new Recovery Kit; choose \"Issue a new Recovery Kit\"")
 	}
+	return e.applyWriteKey(ctx, cur, prov, "key-only")
+}
+
+// sameBucketNewKey reports whether validated inputs name the current
+// generation's bucket and account with a different write key.
+func sameBucketNewKey(cur *state.Generation, prov *b2.Provisioned) bool {
+	return cur.HasB2() && prov != nil && prov.Bucket.Name == cur.B2Bucket &&
+		(cur.B2AccountID == "" || cur.B2AccountID == prov.AccountID) &&
+		prov.ApplianceKey.KeyID != cur.B2KeyID
+}
+
+// applyWriteKey puts an already-validated key (same bucket, same account)
+// on every unexpired generation that used the current one, checks whether
+// the printed kit still reaches B2, and re-keys a pending kit.
+func (e *Engine) applyWriteKey(ctx context.Context, cur *state.Generation, prov *b2.Provisioned, mode string) (*KeyChangeResult, error) {
+	sec := e.Store.SecretsView()
 	oldKeyID := cur.B2KeyID
 	oldSec := sec.Gen(cur.Number)
 	res := &KeyChangeResult{KeyID: prov.ApplianceKey.KeyID}
@@ -397,7 +412,7 @@ func (e *Engine) ChangeB2Key(ctx context.Context, keyID, key string, allowDelete
 
 	now := time.Now().UTC()
 	newCode := ""
-	err = e.Store.Mutate(func(st *state.State, sec *state.Secrets) error {
+	err := e.Store.Mutate(func(st *state.State, sec *state.Secrets) error {
 		for i := range st.Generations {
 			g := &st.Generations[i]
 			n := fmt.Sprint(g.Number)
@@ -415,7 +430,7 @@ func (e *Engine) ChangeB2Key(ctx context.Context, keyID, key string, allowDelete
 				g.B2AccountID = prov.AccountID
 			}
 			gs.B2AppKey = prov.ApplianceKey.Key
-			if gs.RestoreKeyID == oldKeyID && oldKeyID != prov.ApplianceKey.KeyID {
+			if (gs.RestoreKeyID == oldKeyID || g.KitKeyIsWriteKey) && oldKeyID != prov.ApplianceKey.KeyID {
 				if g.KitConfirmedAt.IsZero() {
 					// Not yet confirmed: re-key the pending kit and force a
 					// re-download by changing its activation code.
@@ -434,7 +449,7 @@ func (e *Engine) ChangeB2Key(ctx context.Context, keyID, key string, allowDelete
 		}
 		st.LastB2HealthOK = now
 		st.LastB2HealthProblem = ""
-		st.RecordB2Change(state.B2Change{At: now, Mode: "key-only", Generation: cur.Number, Bucket: cur.B2Bucket,
+		st.RecordB2Change(state.B2Change{At: now, Mode: mode, Generation: cur.Number, Bucket: cur.B2Bucket,
 			OldKeyID: oldKeyID, NewKeyID: prov.ApplianceKey.KeyID, Note: res.KitNote})
 		return nil
 	})
@@ -467,6 +482,14 @@ func (e *Engine) NewB2Generation(ctx context.Context, in B2Input) (int, error) {
 	prov, err := e.resolveB2(ctx, in, st.FirmName)
 	if err != nil {
 		return 0, err
+	}
+	// Same bucket, new key: the current generation must switch to the new
+	// key too, or — if the old key was revoked — its backups keep failing
+	// until the new kit is confirmed and it can't be read in-app afterwards.
+	if sameBucketNewKey(cur, prov) {
+		if _, err := e.applyWriteKey(ctx, cur, prov, "key-only (with new kit)"); err != nil {
+			return 0, err
+		}
 	}
 	n, err := e.issueGeneration(func(_ *state.State, _ *state.Secrets) (state.Generation, state.GenSecrets, error) {
 		g, gs := genFromProvisioned(prov)
@@ -541,12 +564,17 @@ func (e *Engine) StartOver(ctx context.Context, in StartOverInput) (int, error) 
 			if a == nil {
 				return state.Generation{}, state.GenSecrets{}, fmt.Errorf("no active generation")
 			}
-			return cloneB2(a), sec.Gen(a.Number), nil
+			return cloneForNewKit(a, sec.Gen(a.Number))
 		}
 	default:
 		prov, err := e.resolveB2(ctx, in.B2, in.FirmName)
 		if err != nil {
 			return 0, err
+		}
+		if cur != nil && sameBucketNewKey(cur, prov) {
+			if _, err := e.applyWriteKey(ctx, cur, prov, "key-only (start over)"); err != nil {
+				return 0, err
+			}
 		}
 		offsite = prov != nil
 		build = func(*state.State, *state.Secrets) (state.Generation, state.GenSecrets, error) {

@@ -299,8 +299,7 @@ function targetsHTML(d) {
     <tr><td>Local folder <span class="mut mono">${esc(l.path||"")}</span></td><td>${lstate}</td><td>${when(l.lastSuccess)}</td>
       <td>${l.enabled ? `<button onclick="setLocal(false)">Turn off</button>` : (l.available ? `<button onclick="setLocal(true)">Turn on</button>` : "")}</td></tr>
     <tr><td>Backblaze B2 (off-site)</td><td>${bstate}</td><td>${when(b.lastSuccess)}</td>
-      <td>${b.configured ? (b.enabled ? `<button onclick="showB2Off()">Turn off</button>` : `<button onclick="setB2(true)">Turn on</button>`) : ""}</td></tr></table>
-    <div id="b2OffBox"></div>`;
+      <td>${b.configured ? (b.enabled ? `<button onclick="showB2Off()">Turn off</button>` : `<button onclick="setB2(true)">Turn on</button>`) : ""}</td></tr></table>`;
 }
 
 function gensHTML(d) {
@@ -330,6 +329,7 @@ function manageHTML(d) {
 
   <h1 style="margin-top:2rem">Where backups go</h1>
   <div id="targetsInfo"></div>
+  <div id="b2OffBox"></div>
 
   <h1 style="margin-top:2rem">Schedule</h1>
   <p class="mut" id="schedInfo"></p>

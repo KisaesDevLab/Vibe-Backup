@@ -23,9 +23,11 @@ const ProbePrefix = "vibe-backup-probe/"
 // authorize). The probe object is ~60 bytes and expires with the bucket's
 // default retention.
 //
-// Request shapes follow Backblaze's documented b2_get_upload_url,
-// b2_upload_file, and b2_list_file_names (verified against
-// backblaze.com/apidocs 2026-12-06; exercised only against a fake here).
+// Request shapes follow Backblaze's b2_get_upload_url, b2_upload_file, and
+// b2_list_file_names docs (read 2026-12-06): those document the v4 paths
+// and say POST with a JSON body is still accepted; the v2 path used here
+// (as by every other call in this package) was NOT confirmed from the docs
+// and has only run against a fake. Verify on live B2 first.
 func (c *Client) ProbeWriteList(ctx context.Context, bucketID, tag string) error {
 	if c.auth == nil {
 		return fmt.Errorf("b2: probe before authorize")

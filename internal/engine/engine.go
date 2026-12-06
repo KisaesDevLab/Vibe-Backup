@@ -36,8 +36,10 @@ type Engine struct {
 // Recovery Kit is confirmed (BK-6 exit criterion).
 var ErrGateClosed = fmt.Errorf("backups have not been activated: download the Recovery Kit and type its six-word activation code into the console first")
 
-// Repos assembles the destination repositories for the ACTIVE generation.
-// Either may be nil (unconfigured); both nil is an error at call sites.
+// Repos assembles the WRITE destinations for the ACTIVE generation: local
+// when the local target is on, B2 when the generation has a bucket and
+// off-site copies are not paused. Either may be nil; both nil is an error
+// at call sites.
 func (e *Engine) Repos() (local, remote *resticw.Repo, err error) {
 	st := e.Store.View()
 	sec := e.Store.SecretsView()
@@ -49,24 +51,78 @@ func (e *Engine) Repos() (local, remote *resticw.Repo, err error) {
 	if pass == "" {
 		return nil, nil, fmt.Errorf("generation %d has no stored passphrase — state is corrupt, re-run setup", gen.Number)
 	}
-	if e.Cfg.LocalRepoDir != "" {
-		local = &resticw.Repo{
-			Name:     "local",
-			URL:      filepath.Join(e.Cfg.LocalRepoDir, fmt.Sprintf("gen%d", gen.Number)),
-			Password: pass,
-			Prunable: true,
+	if lt := e.LocalTarget(); lt.Enabled {
+		local = localRepo(lt.Path, gen.Number, pass)
+	}
+	if gen.HasB2() && !gen.B2Off {
+		remote = b2Repo(gen, sec.Gen(gen.Number), pass)
+	}
+	return local, remote, nil
+}
+
+func localRepo(dir string, gen int, pass string) *resticw.Repo {
+	return &resticw.Repo{
+		Name:     "local",
+		URL:      filepath.Join(dir, fmt.Sprintf("gen%d", gen)),
+		Password: pass,
+		Prunable: true,
+	}
+}
+
+// b2Repo builds a generation's B2 repository with THAT generation's
+// credentials: its write key, or — if the write key is gone — the
+// read-only restore key from its kit (enough for any read).
+func b2Repo(gen *state.Generation, gs state.GenSecrets, pass string) *resticw.Repo {
+	id, key := gen.B2KeyID, gs.B2AppKey
+	if id == "" || key == "" {
+		id, key = gs.RestoreKeyID, gs.RestoreKey
+	}
+	return &resticw.Repo{
+		Name:     "b2",
+		URL:      fmt.Sprintf("b2:%s:%s", gen.B2Bucket, gen.B2Prefix),
+		Password: pass,
+		Env: map[string]string{
+			"B2_ACCOUNT_ID":  id,
+			"B2_ACCOUNT_KEY": key,
+		},
+	}
+}
+
+// ReadRepos returns the repositories a generation can be READ from
+// (restore, browse), regardless of the write switches: local when its
+// gen<N> repository exists on disk, B2 when the generation has a bucket.
+// gen 0 means the active generation. Expired generations have no
+// passphrase and are refused.
+func (e *Engine) ReadRepos(n int) (local, remote *resticw.Repo, err error) {
+	st := e.Store.View()
+	sec := e.Store.SecretsView()
+	var gen *state.Generation
+	if n == 0 {
+		gen = activeGeneration(&st)
+		if gen == nil {
+			return nil, nil, fmt.Errorf("no active generation — setup has not completed")
+		}
+	} else {
+		gen = st.Generation(n)
+		if gen == nil || gen.KitConfirmedAt.IsZero() {
+			return nil, nil, fmt.Errorf("generation %d does not exist or never received backups", n)
 		}
 	}
-	if gen.B2Bucket != "" {
-		remote = &resticw.Repo{
-			Name:     "b2",
-			URL:      fmt.Sprintf("b2:%s:%s", gen.B2Bucket, gen.B2Prefix),
-			Password: pass,
-			Env: map[string]string{
-				"B2_ACCOUNT_ID":  st.B2KeyID,
-				"B2_ACCOUNT_KEY": sec.B2AppKey,
-			},
+	pass := sec.Passphrases[fmt.Sprint(gen.Number)]
+	if pass == "" {
+		return nil, nil, fmt.Errorf("generation %d has expired — its backups are past the 90-day window", gen.Number)
+	}
+	lt := e.LocalTarget()
+	if lt.Path != "" {
+		if _, serr := os.Stat(filepath.Join(lt.Path, fmt.Sprintf("gen%d", gen.Number), "config")); serr == nil {
+			local = localRepo(lt.Path, gen.Number, pass)
 		}
+	}
+	if gen.HasB2() {
+		remote = b2Repo(gen, sec.Gen(gen.Number), pass)
+	}
+	if local == nil && remote == nil {
+		return nil, nil, fmt.Errorf("generation %d has no repository this appliance can reach", gen.Number)
 	}
 	return local, remote, nil
 }
@@ -94,8 +150,11 @@ func (e *Engine) RunBackup(ctx context.Context) (rec state.RunRecord, err error)
 		}
 	}()
 
+	// The gate is "has ANY kit ever been confirmed": while a new kit is
+	// pending (rotation, B2 change, start over) the previous generation
+	// keeps backing up (D-4). Before the first confirmation, nothing runs.
 	st := e.Store.View()
-	if st.Gate != state.GateActive {
+	if !BackupsAllowed(&st) {
 		return rec, ErrGateClosed
 	}
 	local, remote, err := e.Repos()
@@ -154,7 +213,7 @@ func (e *Engine) RunBackup(ctx context.Context) (rec state.RunRecord, err error)
 		rec.Destinations = append(rec.Destinations, repo.Name)
 	}
 	if local != nil {
-		if err := e.Restic.ForgetAndPrune(ctx, *local); err != nil {
+		if err := e.Restic.ForgetAndPrune(ctx, *local, e.EffectiveSchedule().Retention()); err != nil {
 			// Prune failure doesn't invalidate the snapshot just taken.
 			log.Printf("backup: local prune failed (snapshot is safe): %v", err)
 		}
@@ -210,6 +269,11 @@ func activeGeneration(st *state.State) *state.Generation {
 	}
 	return nil
 }
+
+// BackupsAllowed is the activation gate as backups see it: at least one
+// kit has been confirmed. A pending kit (rotation, B2 change, start over)
+// does NOT stop backups — the confirmed generation keeps running (D-4).
+func BackupsAllowed(st *state.State) bool { return activeGeneration(st) != nil }
 
 // ActiveGeneration exposes the rule for other packages.
 func ActiveGeneration(st *state.State) *state.Generation { return activeGeneration(st) }

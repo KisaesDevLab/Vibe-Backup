@@ -33,14 +33,22 @@
   #msg { position:fixed; bottom:1rem; left:50%; transform:translateX(-50%); background:var(--ink); color:#fff; padding:.6rem 1.1rem; border-radius:8px; display:none; max-width:90%; }
   details { margin-top:.8rem; } summary { cursor:pointer; color:var(--mut); }
   .scope { font-size:.85rem; color:var(--mut); margin-top:2rem; }
+  h2 { font-size:1rem; margin:1.4rem 0 .5rem; }
+  .inline { display:flex; gap:.5rem; align-items:flex-start; color:var(--ink); }
+  .inline input { width:auto; margin-top:.3rem; }
+  .grid3 { display:grid; grid-template-columns:repeat(3, 1fr); gap:.6rem; }
+  select { font:inherit; padding:.5rem .7rem; border:1px solid var(--line); border-radius:8px; width:100%; background:#fff; }
+  .okline { color:var(--ok); }
 </style>
 </head>
 <body>
 <main>
   <div id="statusCard" class="card"><p class="mut">Loading…</p></div>
   <div id="setupCard" class="card" hidden></div>
+  <div id="manageCard" class="card" hidden></div>
   <div id="restoreCard" class="card" hidden>
     <h1>Restore</h1>
+    <div id="genPick" hidden><label>Backups from</label><select id="rGen" onchange="loadSnaps()"></select></div>
     <div id="snapList" class="mut">Loading snapshots…</div>
     <div id="restoreForm" hidden>
       <label>Snapshot</label><input id="rSnap" class="mono" readonly>
@@ -90,8 +98,10 @@ function renderStatus(d) {
   const h = d.health;
   const card = $("statusCard");
   card.className = "card" + (h.level==="alert" ? " alert" : "");
-  if (h.level === "setup") { card.hidden = true; renderSetup(d); return; }
+  if (h.level === "setup") { card.hidden = true; $("manageCard").hidden = true; renderSetup(d); return; }
+  card.hidden = false;
   $("setupCard").hidden = true; setupShown = null;
+  renderManage(d);
   let rows = `
     <dt>Last verified restore</dt><dd class="hero">${esc(h.lastVerifiedRestore)}</dd>
     <dt>Last backup</dt><dd>${esc(h.lastBackup||"—")}</dd>
@@ -108,6 +118,7 @@ function renderStatus(d) {
   }
   let warns = (h.warnings||[]).map(w=>`<div class="warnbox">${esc(w)}</div>`).join("");
   let kitBtn = d.gate==="kit-issued" ? `<button class="primary" onclick="showConfirm()">Print &amp; confirm new Recovery Kit</button>` : "";
+  if (h.action==="fix-b2-key" || h.action==="new-kit") kitBtn += `<button class="primary" onclick="openB2()">Fix this</button>`;
   card.innerHTML = `
     <p class="headline ${h.level}">${esc(h.headline)}</p>
     <dl>${rows}</dl>${warns}
@@ -150,6 +161,7 @@ function renderSetup(d) {
     <label>Application key</label><input id="sKey" type="password" class="mono" autocomplete="off">
     <p class="mut">The key needs list, read, and write access to the bucket. Ideally it has <strong>no</strong> delete permission (only creatable with the Backblaze CLI/API).</p>
     <label style="display:flex;gap:.5rem;align-items:flex-start;color:var(--ink)"><input type="checkbox" id="sAllowDel" style="width:auto;margin-top:.3rem"><span>My key can delete (created in the Backblaze web page). Allow it anyway. <span class="mut">Object Lock still protects data for 90 days, but the status card will carry a permanent warning.</span></span></label>
+    ${d.targets?.local?.available && !d.targets?.local?.enabled ? `<label class="inline"><input type="checkbox" id="sLocal"><span>Also keep a copy in the local backup folder (${esc(d.targets.local.path)}) — faster restores; it is not an off-site copy.</span></label>` : ""}
     <p class="mut">Leave all three Backblaze fields empty for local-only backup — not recommended.</p>
     <div class="row"><button class="primary" id="setupBtn" onclick="doSetup()">Connect backup storage</button></div>`;
 }
@@ -170,7 +182,7 @@ function showConfirm(){ $("confirmBox").innerHTML = confirmHTML(); }
 async function doSetup() {
   const b = $("setupBtn"); b.disabled = true;
   try {
-    await api("/api/setup", {method:"POST", body: JSON.stringify({firmName:$("sFirm").value, b2Bucket:$("sBucket").value, b2KeyId:$("sKeyId").value, b2Key:$("sKey").value, b2AllowDelete:$("sAllowDel").checked, notifyEmail:$("sEmail")?.value||""})});
+    await api("/api/setup", {method:"POST", body: JSON.stringify({firmName:$("sFirm").value, b2Bucket:$("sBucket").value, b2KeyId:$("sKeyId").value, b2Key:$("sKey").value, b2AllowDelete:$("sAllowDel").checked, notifyEmail:$("sEmail")?.value||"", local: $("sLocal")?.checked ? true : undefined})});
     msg("Storage connected. Now print the Recovery Kit."); refresh();
   } catch(e){ msg("Setup failed: "+e.message, 10000); } finally { b.disabled = false; }
 }
@@ -209,12 +221,24 @@ async function testEmail() {
 
 async function showRestore() {
   const c = $("restoreCard"); c.hidden = false; c.scrollIntoView({behavior:"smooth"});
+  const gens = (statusData?.generations||[]).filter(g => g.restorable);
+  const sel = $("rGen");
+  sel.innerHTML = gens.map(g => `<option value="${g.number}">Generation ${g.number} — ${g.status==="active" ? "current" : "retired, restorable until " + new Date(g.expiresAt).toLocaleDateString()}${g.bucket ? " (" + esc(g.bucket) + ")" : " (local)"}</option>`).join("");
+  $("genPick").hidden = gens.length < 2;
+  loadSnaps();
+}
+
+function curGen(){ return $("rGen").value || "0"; }
+
+async function loadSnaps() {
+  $("restoreForm").hidden = true;
+  $("snapList").textContent = "Loading snapshots…";
   try {
-    const snaps = await api("/api/snapshots");
+    const snaps = await api(`api/snapshots?generation=${encodeURIComponent(curGen())}`);
     if (!snaps.length) { $("snapList").textContent = "No snapshots yet."; return; }
     $("snapList").innerHTML = "<table><tr><th>Date</th><th>Snapshot</th><th></th></tr>" + snaps.map(s =>
-      `<tr><td>${new Date(s.time).toLocaleString()}</td><td class="mono">${s.short_id}</td>
-       <td><button onclick="pick('${s.short_id}')">Choose</button></td></tr>`).join("") + "</table>";
+      `<tr><td>${new Date(s.time).toLocaleString()}</td><td class="mono">${esc(s.short_id)}</td>
+       <td><button onclick="pick('${esc(s.short_id)}')">Choose</button></td></tr>`).join("") + "</table>";
   } catch(e){ $("snapList").textContent = e.message; }
 }
 
@@ -223,17 +247,221 @@ function pick(id){ $("restoreForm").hidden = false; $("rSnap").value = id; }
 function restoreFile() {
   const s = $("rSnap").value, p = $("rPath").value;
   if (!s || !p) { msg("Choose a snapshot and enter a path."); return; }
-  window.location = `/api/restore/file?snapshot=${encodeURIComponent(s)}&path=${encodeURIComponent(p)}`;
+  // Relative URL: must stay inside the console proxy prefix.
+  window.location = `api/restore/file?generation=${encodeURIComponent(curGen())}&snapshot=${encodeURIComponent(s)}&path=${encodeURIComponent(p)}`;
 }
 
 async function restoreModule() {
   try {
-    const r = await api("/api/restore/module", {method:"POST", body: JSON.stringify({snapshot:$("rSnap").value, module:$("rModule").value, confirm:$("rConfirm").value})});
+    const r = await api("/api/restore/module", {method:"POST", body: JSON.stringify({snapshot:$("rSnap").value, module:$("rModule").value, confirm:$("rConfirm").value, generation: Number(curGen())})});
     let items = (r.checklist||[]).map(i=>`<li><strong>${esc(i.module)}</strong>: ${esc(i.action)}</li>`).join("");
     let note = r.secretsNote ? `<div class="warnbox">${esc(r.secretsNote)}</div>` : "";
     $("checklist").innerHTML = `<h1>Restored. Before you're done:</h1>${note}<ul>${items}</ul>`;
     msg("Module restored — work the checklist.");
   } catch(e){ msg("Restore failed: "+e.message, 12000); }
+}
+
+// ---------------------------------------------------------------- management
+// Built ONCE; refreshes only update the read-only parts (ids ending in
+// "Info"), so the 30s poll never wipes a form someone is filling in.
+let manageBuilt = false;
+function renderManage(d) {
+  const c = $("manageCard"); c.hidden = false;
+  if (!manageBuilt) { c.innerHTML = manageHTML(d); manageBuilt = true; fillSchedule(d); b2ModeChanged(); soModeChanged(); }
+  $("b2Info").innerHTML = b2InfoHTML(d);
+  $("targetsInfo").innerHTML = targetsHTML(d);
+  $("genInfo").innerHTML = gensHTML(d);
+  $("schedInfo").textContent = schedLine(d);
+}
+
+function when(t){ return t && !t.startsWith("0001") ? new Date(t).toLocaleString() : "never"; }
+
+function b2InfoHTML(d) {
+  const b = d.b2||{};
+  if (!b.configured) return `<p class="mut">No Backblaze bucket — this appliance keeps no off-site copy. Connect one below (it issues a new Recovery Kit).</p>`;
+  let rows = `<dt>Bucket</dt><dd class="mono">${esc(b.bucket)}${b.off ? " — <strong>paused</strong>" : ""}</dd>
+    <dt>Key ID</dt><dd class="mono">${esc(b.keyId)}${b.keyChangedAt && !b.keyChangedAt.startsWith("0001") ? ` <span class="mut">(replaced ${when(b.keyChangedAt)})</span>` : ""}</dd>
+    <dt>Last Backblaze check</dt><dd>${b.lastHealthProblem ? `<strong>${esc(b.lastHealthProblem)}</strong>` : (b.lastHealthOk && !b.lastHealthOk.startsWith("0001") ? `<span class="okline">OK</span> ${when(b.lastHealthOk)}` : "not yet checked")}</dd>
+    <dt>Off-site retention</dt><dd>${b.retentionDays} days, fixed <span class="mut">— ${esc(d.schedule?.b2RetentionNote||"")}</span></dd>`;
+  if (b.pending) rows += `<dt>Waiting for new kit</dt><dd>Generation ${b.pending.generation}${b.pending.bucket ? " → " + esc(b.pending.bucket) : " (local only)"}</dd>`;
+  let warn = "";
+  if (b.keyCanDelete) warn += `<div class="warnbox">This key can delete files. Object Lock still protects each backup for 90 days, but replace it with a no-delete key when you can.</div>`;
+  if (b.kitStale) warn += `<div class="warnbox"><strong>Your printed Recovery Kit no longer works for Backblaze.</strong> Choose “Issue a new Recovery Kit” below with the same bucket and your new key.</div>`;
+  const ch = (b.changes||[]).slice().reverse().map(c => `<li>${when(c.at)} — ${c.mode==="key-only" ? "key " + esc(c.oldKeyId) + " → " + esc(c.newKeyId) : "new kit for " + esc(c.bucket||"local")}${c.note ? ` <span class="mut">${esc(c.note)}</span>` : ""}</li>`).join("");
+  return `<dl>${rows}</dl>${warn}${ch ? `<details><summary>Recent changes</summary><ul>${ch}</ul></details>` : ""}`;
+}
+
+function targetsHTML(d) {
+  const t = d.targets||{}, l = t.local||{}, b = t.b2||{};
+  const lstate = l.enabled ? (l.sameDiskAsState ? "On — on the appliance's own disk" : "On") : (l.available ? "Off" : "Off — no local folder is connected");
+  const bstate = b.configured ? (b.enabled ? "On" : "<strong>Off — no off-site copy</strong>") : "Not connected";
+  return `<table><tr><th>Where</th><th>Status</th><th>Last good copy</th><th></th></tr>
+    <tr><td>Local folder <span class="mut mono">${esc(l.path||"")}</span></td><td>${lstate}</td><td>${when(l.lastSuccess)}</td>
+      <td>${l.enabled ? `<button onclick="setLocal(false)">Turn off</button>` : (l.available ? `<button onclick="setLocal(true)">Turn on</button>` : "")}</td></tr>
+    <tr><td>Backblaze B2 (off-site)</td><td>${bstate}</td><td>${when(b.lastSuccess)}</td>
+      <td>${b.configured ? (b.enabled ? `<button onclick="showB2Off()">Turn off</button>` : `<button onclick="setB2(true)">Turn on</button>`) : ""}</td></tr></table>`;
+}
+
+function gensHTML(d) {
+  return `<table><tr><th>Gen</th><th>Status</th><th>Where</th><th>Restorable until</th></tr>` + (d.generations||[]).map(g =>
+    `<tr><td>${g.number}</td><td>${esc(g.status)}</td><td class="mono">${esc(g.bucket ? g.bucket + "/" + g.prefix : "local only")}</td>
+     <td>${g.status==="retired" ? new Date(g.expiresAt).toLocaleDateString() : (g.status==="active" ? "current" : "—")}</td></tr>`).join("") + `</table>`;
+}
+
+function schedLine(d) {
+  const e = d.schedule?.effective||{};
+  return `Now: backup daily at ${e.backupAt}, restore drill on day ${e.drillDay} of each month, local copies kept ${e.keepDaily} daily / ${e.keepWeekly} weekly / ${e.keepMonthly} monthly.`;
+}
+
+function manageHTML(d) {
+  return `
+  <h1 id="b2Section">Backblaze B2</h1>
+  <div id="b2Info"></div>
+  <h2>Change Backblaze settings</h2>
+  <label class="inline"><input type="radio" name="b2Mode" value="key-only" checked onchange="b2ModeChanged()"><span><strong>Replace the key</strong> — same bucket, new application key. No new Recovery Kit.</span></label>
+  <label class="inline"><input type="radio" name="b2Mode" value="new-generation" onchange="b2ModeChanged()"><span><strong>Issue a new Recovery Kit</strong> — a different bucket or account, or the same bucket with a new key printed on the kit. Backups continue as now until you confirm the new kit; current backups stay restorable for 90 days.</span></label>
+  <div id="b2BucketRow"><label>Bucket name <span class="mut">(an existing bucket with Object Lock; leave empty to create one with a master key)</span></label><input id="bBucket" class="mono" autocomplete="off"></div>
+  <label>Application key ID</label><input id="bKeyId" class="mono" autocomplete="off">
+  <label>Application key</label><input id="bKey" type="password" class="mono" autocomplete="off">
+  <label class="inline"><input type="checkbox" id="bAllowDel"><span>My key can delete (made in the Backblaze web page). Allow it anyway. <span class="mut">The status card will carry a permanent warning.</span></span></label>
+  <div class="row"><button onclick="testB2()">Test</button><button class="primary" id="b2Save" onclick="saveB2()">Save</button></div>
+  <div id="b2Result"></div>
+
+  <h1 style="margin-top:2rem">Where backups go</h1>
+  <div id="targetsInfo"></div>
+  <div id="b2OffBox"></div>
+
+  <h1 style="margin-top:2rem">Schedule</h1>
+  <p class="mut" id="schedInfo"></p>
+  <div class="grid3">
+    <div><label>Daily backup time (24h)</label><input id="scAt" placeholder="01:30"></div>
+    <div><label>Drill day of month (1–28)</label><input id="scDay" type="number" min="1" max="28"></div>
+    <div></div>
+    <div><label>Local: daily copies</label><input id="scD" type="number" min="1"></div>
+    <div><label>Local: weekly copies</label><input id="scW" type="number" min="0"></div>
+    <div><label>Local: monthly copies</label><input id="scM" type="number" min="0"></div>
+  </div>
+  <p class="mut">Backblaze copies are always kept 90 days. That can't be shortened or lengthened here: it is enforced by Backblaze's compliance lock so ransomware can't erase them.</p>
+  <div class="row"><button class="primary" onclick="saveSchedule()">Save schedule</button><button onclick="resetSchedule()">Use defaults</button></div>
+
+  <h1 style="margin-top:2rem">Recovery Kit generations</h1>
+  <div id="genInfo"></div>
+
+  <details style="margin-top:1.5rem"><summary>Start over</summary>
+    <p>Re-enter your firm name and storage, and get a <strong>new Recovery Kit</strong>. Nothing is deleted: backups continue as they are until you confirm the new kit, and every earlier generation stays restorable until it expires.</p>
+    <label>Firm name</label><input id="soFirm" value="${esc(d.firmName||"")}">
+    <label>Email for failure alerts</label><input id="soEmail" value="${esc(d.notify?.email||"")}">
+    <label>Backblaze</label>
+    <select id="soMode" onchange="soModeChanged()">
+      <option value="keep">Keep the current bucket and key</option>
+      <option value="existing">Use an existing bucket with its key</option>
+      <option value="provision">Create a new bucket with a master key</option>
+      <option value="none">No Backblaze (local only — not recommended)</option>
+    </select>
+    <div id="soB2">
+      <div id="soBucketRow"><label>Bucket name</label><input id="soBucket" class="mono" autocomplete="off"></div>
+      <label>Key ID</label><input id="soKeyId" class="mono" autocomplete="off">
+      <label>Key</label><input id="soKey" type="password" class="mono" autocomplete="off">
+      <label class="inline"><input type="checkbox" id="soAllowDel"><span>My key can delete. Allow it anyway.</span></label>
+    </div>
+    ${d.targets?.local?.available ? `<label class="inline"><input type="checkbox" id="soLocal" ${d.targets.local.enabled ? "checked" : ""}><span>Keep a copy in the local backup folder</span></label>` : ""}
+    <div id="soNoOff" hidden><label>Type <strong>${esc(d.targets?.noOffsitePhrase||"")}</strong> to confirm leaving this appliance without an off-site copy</label><input id="soNoOffIn"></div>
+    <label>Type <strong>${esc(d.targets?.startOverPhrase||"start over")}</strong> to confirm</label><input id="soConfirm">
+    <div class="row"><button class="danger" onclick="startOver()">Start over with a new Recovery Kit</button></div>
+  </details>`;
+}
+
+function fillSchedule(d) {
+  const e = d.schedule?.effective||{};
+  $("scAt").value = e.backupAt||""; $("scDay").value = e.drillDay||1;
+  $("scD").value = e.keepDaily; $("scW").value = e.keepWeekly; $("scM").value = e.keepMonthly;
+}
+
+function b2Mode(){ return document.querySelector('input[name="b2Mode"]:checked')?.value || "key-only"; }
+function b2ModeChanged(){ $("b2BucketRow").hidden = b2Mode() === "key-only"; $("b2Save").textContent = b2Mode()==="key-only" ? "Replace key" : "Issue new Recovery Kit"; }
+function soModeChanged(){
+  const m = $("soMode").value;
+  $("soB2").hidden = (m === "keep" || m === "none");
+  $("soBucketRow").hidden = m !== "existing";
+  $("soNoOff").hidden = m !== "none";
+}
+function openB2(){ const c=$("manageCard"); c.hidden=false; $("b2Section")?.scrollIntoView({behavior:"smooth"}); }
+
+function b2Body() {
+  return {mode: b2Mode(), b2Bucket: b2Mode()==="key-only" ? "" : $("bBucket").value, b2KeyId: $("bKeyId").value, b2Key: $("bKey").value, b2AllowDelete: $("bAllowDel").checked};
+}
+
+async function testB2() {
+  const body = b2Body(); body.mode = body.mode === "key-only" ? "key-only" : (body.b2Bucket.trim() ? "existing" : "provision");
+  try {
+    const r = await api("api/b2/test", {method:"POST", body: JSON.stringify(body)});
+    let t = r.note || `The key works: it can write to and list ${r.bucket}.`;
+    if (r.deleteCapable) t += " Warning: this key can delete files.";
+    if (b2Mode()==="key-only" && !r.sameAccount) t += " But it belongs to a different Backblaze account — that needs a new Recovery Kit.";
+    $("b2Result").innerHTML = `<div class="warnbox">${esc(t)}</div>`;
+  } catch(e){ $("b2Result").innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; }
+}
+
+async function saveB2() {
+  const b = $("b2Save"); b.disabled = true;
+  try {
+    const r = await api("api/b2/change", {method:"POST", body: JSON.stringify(b2Body())});
+    $("bKey").value = "";
+    if (b2Mode()==="key-only") {
+      $("b2Result").innerHTML = `<div class="warnbox">Key replaced. ${esc(r.kitNote||"Your Recovery Kit is unaffected.")}</div>`;
+      msg("Backblaze key replaced.");
+    } else {
+      $("b2Result").innerHTML = `<div class="warnbox">New Recovery Kit issued (generation ${r.generation}). Print it and type its six words in the status card above. Backups continue as now until then.</div>`;
+      msg("New Recovery Kit issued — print and confirm it.");
+    }
+    refresh();
+  } catch(e){ $("b2Result").innerHTML = `<div class="warnbox">${esc(e.message)}</div>`; }
+  finally { b.disabled = false; }
+}
+
+async function setLocal(on) {
+  try { await api("api/targets/local", {method:"POST", body: JSON.stringify({enabled:on})}); msg(on ? "Local backup folder turned on." : "Local backup folder turned off."); refresh(); }
+  catch(e){ msg(e.message, 10000); }
+}
+
+function showB2Off() {
+  const p = statusData?.targets?.noOffsitePhrase||"";
+  $("b2OffBox").innerHTML = `<div class="warnbox"><p>Turning Backblaze off leaves <strong>no off-site copy</strong>: fire, theft, or ransomware that reaches this site leaves nothing to restore. Existing Backblaze backups stay restorable.</p>
+    <label>Type <strong>${esc(p)}</strong> to confirm</label><input id="b2OffIn">
+    <div class="row"><button class="danger" onclick="setB2(false)">Turn off off-site backups</button></div></div>`;
+}
+
+async function setB2(on) {
+  try {
+    await api("api/targets/b2", {method:"POST", body: JSON.stringify({enabled:on, confirm: $("b2OffIn")?.value||""})});
+    msg(on ? "Off-site backups turned back on." : "Off-site backups are OFF."); $("b2OffBox").innerHTML = ""; refresh();
+  } catch(e){ msg(e.message, 10000); }
+}
+
+async function saveSchedule() {
+  try {
+    await api("api/schedule", {method:"POST", body: JSON.stringify({backupAt:$("scAt").value, drillDay:Number($("scDay").value), keepDaily:Number($("scD").value), keepWeekly:Number($("scW").value), keepMonthly:Number($("scM").value)})});
+    msg("Schedule saved."); await refresh(); fillSchedule(statusData);
+  } catch(e){ msg(e.message, 10000); }
+}
+
+async function resetSchedule() {
+  try { await api("api/schedule", {method:"POST", body: JSON.stringify({reset:true})}); msg("Schedule back to defaults."); await refresh(); fillSchedule(statusData); }
+  catch(e){ msg(e.message, 10000); }
+}
+
+async function startOver() {
+  const m = $("soMode").value;
+  const body = {confirm:$("soConfirm").value, firmName:$("soFirm").value, notifyEmail:$("soEmail").value, mode:m,
+    b2Bucket: m==="existing" ? $("soBucket").value : "", b2KeyId:$("soKeyId").value, b2Key:$("soKey").value, b2AllowDelete:$("soAllowDel").checked,
+    confirmNoOffsite: $("soNoOffIn").value};
+  if ($("soLocal")) body.local = $("soLocal").checked;
+  try {
+    const r = await api("api/start-over", {method:"POST", body: JSON.stringify(body)});
+    $("soKey").value = ""; $("soConfirm").value = "";
+    msg(`New Recovery Kit issued (generation ${r.generation}) — print it and confirm it in the status card.`, 10000);
+    refresh(); window.scrollTo({top:0, behavior:"smooth"});
+  } catch(e){ msg(e.message, 12000); }
 }
 
 refresh();

@@ -99,9 +99,9 @@ func Evaluate(st state.State, localRepo bool, now time.Time) Status {
 	}
 
 	// Destinations.
-	if gen != nil && gen.B2Bucket != "" {
+	if gen.HasB2() && !gen.B2Off {
 		s.OffsiteCopy = fmt.Sprintf("B2 (%s), locked, %d-day retention", gen.B2Bucket, 90)
-		if st.B2KeyCanDelete {
+		if gen.B2KeyCanDelete {
 			s.Warnings = append(s.Warnings, "The Backblaze key on this appliance is allowed to delete files. Object Lock still protects data for 90 days, but anyone who controls this appliance could delete older backups. Replace it with a no-delete key.")
 			if s.Level == OK {
 				s.Level = Warn
@@ -109,9 +109,24 @@ func Evaluate(st state.State, localRepo bool, now time.Time) Status {
 		}
 	} else {
 		s.OffsiteCopy = "none — local only"
+		if gen.HasB2() {
+			s.OffsiteCopy = "PAUSED — off-site copies turned off"
+		}
 		s.Warnings = append(s.Warnings, "No off-site copy. Fire, theft, or ransomware that reaches the local drive leaves nothing to restore.")
 		if s.Level == OK {
 			s.Level = Warn
+		}
+	}
+	// A kit whose printed restore key Backblaze now rejects cannot do a
+	// bare-metal restore from B2 — one sentence, one action.
+	if gen != nil && gen.KitStale {
+		s.Warnings = append(s.Warnings, "Your printed Recovery Kit carries a Backblaze key that no longer works. Issue a new Recovery Kit (Backblaze B2 section) and print it.")
+		if s.Level == OK {
+			s.Level = Warn
+		}
+		if s.Headline == "" {
+			s.Headline = "Your printed Recovery Kit can no longer restore from Backblaze — issue a new one."
+			s.Action = "new-kit"
 		}
 	}
 	if localRepo {
@@ -144,7 +159,7 @@ func Evaluate(st state.State, localRepo bool, now time.Time) Status {
 		s.B2Account = "SUSPENDED"
 	case "unauthorized":
 		s.Level = Alert
-		s.Headline = "The appliance's Backblaze key was rejected — it may have been revoked."
+		s.Headline = "The appliance's Backblaze key was rejected — enter a replacement key in the Backblaze B2 section."
 		s.Action = "fix-b2-key"
 		s.B2Account = "key rejected"
 	default:

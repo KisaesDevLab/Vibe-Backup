@@ -134,4 +134,54 @@ VAL=$(docker exec "$PG" psql -U vibe -d fake_db -At -c "SELECT payload FROM sent
 step "evidence log recorded the story"
 curl -fsS "$API/evidence" | grep -q '"type":"drill"' || fail "no drill evidence"
 
+step "management: schedule validation and persistence"
+CODE=$(status POST "$API/schedule" '{"backupAt":"25:61","drillDay":1,"keepDaily":14}')
+[ "$CODE" = "400" ] || fail "bad schedule accepted (HTTP $CODE)"
+CODE=$(status POST "$API/schedule" '{"backupAt":"22:15","drillDay":12,"keepDaily":7,"keepWeekly":4,"keepMonthly":2}')
+[ "$CODE" = "200" ] || fail "schedule save (HTTP $CODE): $(cat "$TMP/out")"
+curl -fsS "$API/status" | grep -q '"backupAt":"22:15"' || fail "schedule not in status"
+OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "backup with custom keep counts: $OUT"
+
+step "management: the only target can't be turned off"
+CODE=$(status POST "$API/targets/local" '{"enabled":false}')
+[ "$CODE" = "400" ] || fail "turning off the only target must be refused (HTTP $CODE)"
+
+newest() { curl -fsS "$API/snapshots?generation=$1" | grep -o '"short_id":"[^"]*"' | head -1 | cut -d'"' -f4; }
+# Snapshots are listed newest-first; same-day ones collapse under
+# --keep-daily, so compare the newest ID rather than counting.
+BEFORE=$(newest 1)
+
+step "start over: wrong phrase refused, then a new generation behind the gate"
+CODE=$(status POST "$API/start-over" '{"confirm":"yes","firmName":"E2E Firm Two","mode":"none"}')
+[ "$CODE" = "400" ] || fail "start over without the phrase must be refused"
+CODE=$(status POST "$API/start-over" '{"confirm":"start over","firmName":"E2E Firm Two","mode":"none"}')
+[ "$CODE" = "200" ] || fail "start over (HTTP $CODE): $(cat "$TMP/out")"
+grep -q '"generation":2' "$TMP/out" || fail "start over did not issue generation 2: $(cat "$TMP/out")"
+
+step "while the new kit is pending, backups continue on generation 1 (D-4)"
+OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "backup with kit pending: $OUT"
+echo "$OUT" | grep -q '"ok":true' || fail "backup with kit pending not ok: $OUT"
+AFTER=$(newest 1)
+[ -n "$AFTER" ] && [ "$AFTER" != "$BEFORE" ] || fail "the pending-period backup must land in generation 1 ($BEFORE -> $AFTER)"
+
+step "confirm generation 2's kit; next backup lands in generation 2"
+curl -fsS -o "$TMP/kit2.pdf" "$API/kit.pdf" || fail "kit 2 download"
+head -c 4 "$TMP/kit2.pdf" | grep -q '%PDF' || fail "kit 2 is not a PDF"
+docker cp "$VB":/var/lib/vibe-backup/state.json "$TMP/state.json" >/dev/null
+WORDS2=$(sed -n 's/.*"verificationCode": "\([^"]*\)".*/\1/p' "$TMP/state.json")
+[ -n "$WORDS2" ] && [ "$WORDS2" != "$WORDS" ] || fail "generation 2 needs its own activation code"
+curl -fsS -X POST "$API/kit/confirm" -H 'Content-Type: application/json' \
+  -d "{\"code\":\"$WORDS2\"}" >/dev/null || fail "confirm kit 2"
+OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "gen 2 backup: $OUT"
+G2=$(curl -fsS "$API/snapshots?generation=2" | grep -o '"short_id"' | wc -l)
+[ "$G2" = "1" ] || fail "generation 2 should hold exactly one snapshot (got $G2)"
+curl -fsS "$API/status" | grep -q '"status":"retired"' || fail "generation 1 not shown retired"
+
+step "retired generation 1 is still restorable (T0 from gen 1)"
+OLD=$(newest 1)
+[ -n "$OLD" ] || fail "no generation 1 snapshot id"
+curl -fsS -o "$TMP/file1" "$API/restore/file?generation=1&snapshot=$OLD&path=volumes/vibe-fake/vb-e2e-data/workpaper.txt" \
+  || fail "T0 restore from retired generation"
+grep -q "workpaper-content" "$TMP/file1" || fail "gen 1 T0 content mismatch"
+
 PASS=1

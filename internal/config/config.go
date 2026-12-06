@@ -1,13 +1,19 @@
 // Package config resolves the sidecar's runtime configuration from the
-// environment. Per design rule 1 (the operator makes no backup decisions),
-// every knob has a default; env overrides exist for the appliance installer
-// and for tests, not for operators.
+// environment. Every knob has a default; env overrides exist for the
+// appliance installer and for tests. Since 2026-12-06 (owner decision,
+// QUESTIONS.md) the schedule, local GFS keep counts, and the local/B2
+// target switches are ALSO operator-editable in the UI; those overrides
+// live in state.json and win over the env defaults here.
 package config
 
 import (
 	"os"
 	"time"
 )
+
+// DefaultLocalRepo is where the appliance bind-mounts the local backup
+// folder inside the container.
+const DefaultLocalRepo = "/var/lib/vibe-backup-local"
 
 type Config struct {
 	// Addr is the HTTP listen address for the API/UI.
@@ -19,9 +25,15 @@ type Config struct {
 	// DockerHost is the Docker API endpoint — in production a socket proxy,
 	// never the raw socket (see docs/socket-proxy.md for required endpoints).
 	DockerHost string
-	// LocalRepoDir is the local restic repository path (USB/NAS mount).
-	// Empty means no local destination; the run warns but proceeds (§2).
+	// LocalRepoDir is the local restic repository path from
+	// VIBE_BACKUP_LOCAL_REPO (standalone installs). When set it wins over
+	// LocalRepoFixed, and — unless the operator has flipped the switch in
+	// the UI — local backups are on.
 	LocalRepoDir string
+	// LocalRepoFixed is the in-container path the appliance bind-mounts a
+	// host folder at. Used when LocalRepoDir is empty; local backups there
+	// are off until the operator turns them on.
+	LocalRepoFixed string
 	// PGContainer is the ParadeDB container name for exec-based dumps.
 	PGContainer string
 	// ExtraPaths are host paths mounted into the sidecar to capture
@@ -32,7 +44,8 @@ type Config struct {
 	ApplianceManifest string
 	// BackupAt is the daily backup time, firm-local ("01:30").
 	BackupAt string
-	// DrillDay is the day-of-month for the restore drill.
+	// DrillDay is the day-of-month for the restore drill (default; the
+	// operator can override it, clamped to 1-28).
 	DrillDay int
 	// Location is the firm's timezone.
 	Location *time.Location
@@ -55,6 +68,7 @@ func FromEnv() Config {
 		StateDir:          getenv("VIBE_BACKUP_STATE_DIR", "/var/lib/vibe-backup"),
 		DockerHost:        getenv("DOCKER_HOST", "unix:///var/run/docker.sock"),
 		LocalRepoDir:      os.Getenv("VIBE_BACKUP_LOCAL_REPO"),
+		LocalRepoFixed:    DefaultLocalRepo,
 		PGContainer:       getenv("VIBE_BACKUP_PG_CONTAINER", "paradedb"),
 		ApplianceManifest: os.Getenv("VIBE_BACKUP_APPLIANCE_MANIFEST"),
 		BackupAt:          getenv("VIBE_BACKUP_AT", "01:30"),

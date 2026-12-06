@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +56,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/restore/file", s.handleRestoreFile)
 	mux.HandleFunc("POST /api/restore/module", s.handleRestoreModule)
 	mux.HandleFunc("GET /api/evidence", s.handleEvidence)
+	// Post-setup management (owner decision 2026-12-06).
+	mux.HandleFunc("POST /api/b2/test", s.handleB2Test)
+	mux.HandleFunc("POST /api/b2/change", s.handleB2Change)
+	mux.HandleFunc("POST /api/targets/local", s.handleTargetLocal)
+	mux.HandleFunc("POST /api/targets/b2", s.handleTargetB2)
+	mux.HandleFunc("POST /api/schedule", s.handleSchedule)
+	mux.HandleFunc("POST /api/start-over", s.handleStartOver)
 
 	sub, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /", http.FileServerFS(sub))
@@ -76,8 +84,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	jsonOut(w, 200, s.status())
+}
+
+// status assembles GET /api/status. It must never carry a secret: no
+// application key, restore key, or passphrase — key IDs only.
+func (s *Server) status() map[string]any {
 	st := s.Engine.Store.View()
-	hs := health.Evaluate(st, s.Engine.Cfg.LocalRepoDir != "", time.Now())
+	lt := s.Engine.LocalTarget()
+	hs := health.Evaluate(st, lt.Enabled, time.Now())
+	if lt.Enabled && lt.SameDiskAsState {
+		// Not a health problem (it still protects against mistakes), so no
+		// level change — just say what the copy does not protect against.
+		hs.Warnings = append(hs.Warnings, "The local backup folder is on the appliance's own disk (no separate drive is mounted there). It helps undo mistakes, but if this disk fails the local copy is lost with it. Mount a USB drive or NAS share at the local folder to fix this.")
+	}
 	out := map[string]any{
 		"health":     hs,
 		"firmName":   st.FirmName,
@@ -92,7 +112,93 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"mailerReady":    s.Engine.Notify != nil,
 		"pingConfigured": s.Engine.Cfg.PingURL != "",
 	}
-	jsonOut(w, 200, out)
+	out["b2"] = b2Status(&st)
+	out["targets"] = targetsStatus(&st, lt)
+	out["schedule"] = map[string]any{
+		"effective":       s.Engine.EffectiveSchedule(),
+		"defaults":        s.Engine.DefaultSchedule(),
+		"b2RetentionNote": "Backblaze copies are kept 90 days and can't be shortened: compliance-mode Object Lock is what stops ransomware or a stolen key from deleting them.",
+	}
+	out["generations"] = generationsStatus(&st)
+	return out
+}
+
+func b2Status(st *state.State) map[string]any {
+	out := map[string]any{"configured": false, "retentionDays": 90}
+	gen := engine.ActiveGeneration(st)
+	if gen.HasB2() {
+		out["configured"] = true
+		out["bucket"] = gen.B2Bucket
+		out["prefix"] = gen.B2Prefix
+		out["keyId"] = gen.B2KeyID
+		out["accountId"] = gen.B2AccountID
+		out["keyCanDelete"] = gen.B2KeyCanDelete
+		out["keyChangedAt"] = gen.B2KeyChangedAt
+		out["off"] = gen.B2Off
+		out["kitStale"] = gen.KitStale
+	}
+	out["lastHealthOk"] = st.LastB2HealthOK
+	out["lastHealthProblem"] = st.LastB2HealthProblem
+	if last := st.CurrentGeneration(); last != nil && last.KitConfirmedAt.IsZero() && (gen == nil || last.Number != gen.Number) {
+		out["pending"] = map[string]any{"generation": last.Number, "bucket": last.B2Bucket, "keyId": last.B2KeyID}
+	}
+	changes := st.B2Changes
+	if len(changes) > 5 {
+		changes = changes[len(changes)-5:]
+	}
+	out["changes"] = changes
+	return out
+}
+
+func targetsStatus(st *state.State, lt engine.LocalTargetInfo) map[string]any {
+	lastOK := map[string]time.Time{}
+	for _, r := range st.LastBackups {
+		if !r.OK {
+			continue
+		}
+		for _, d := range r.Destinations {
+			lastOK[d] = r.At
+		}
+	}
+	gen := engine.ActiveGeneration(st)
+	return map[string]any{
+		"local": map[string]any{
+			"enabled": lt.Enabled, "available": lt.Available, "path": lt.Path, "source": lt.Source,
+			"sameDiskAsState": lt.SameDiskAsState,
+			"lastSuccess":     lastOK["local"],
+		},
+		"b2": map[string]any{
+			"enabled":     gen.HasB2() && !gen.B2Off,
+			"configured":  gen.HasB2(),
+			"lastSuccess": lastOK["b2"],
+		},
+		"noOffsitePhrase": engine.NoOffsitePhrase,
+		"startOverPhrase": engine.StartOverPhrase,
+	}
+}
+
+func generationsStatus(st *state.State) []map[string]any {
+	now := time.Now()
+	var out []map[string]any
+	for i := len(st.Generations) - 1; i >= 0; i-- {
+		g := st.Generations[i]
+		status := "pending"
+		switch {
+		case engine.Expired(&g, now):
+			status = "expired"
+		case !g.RetiredAt.IsZero():
+			status = "retired"
+		case !g.KitConfirmedAt.IsZero():
+			status = "active"
+		}
+		out = append(out, map[string]any{
+			"number": g.Number, "status": status, "createdAt": g.CreatedAt,
+			"kitConfirmedAt": g.KitConfirmedAt, "retiredAt": g.RetiredAt, "expiresAt": engine.ExpiresAt(&g),
+			"bucket": g.B2Bucket, "prefix": g.B2Prefix, "keyId": g.B2KeyID,
+			"restorable": status == "active" || status == "retired",
+		})
+	}
+	return out
 }
 
 func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
@@ -104,12 +210,14 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		B2Bucket    string `json:"b2Bucket"`
 		AllowDelete bool   `json:"b2AllowDelete"`
 		NotifyEmail string `json:"notifyEmail"`
+		Local       *bool  `json:"local"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		jsonErr(w, 400, err)
 		return
 	}
 	err := s.Engine.Setup(r.Context(), engine.SetupInput{
+		Local:         in.Local,
 		FirmName:      in.FirmName,
 		ApplianceID:   in.ApplianceID,
 		B2MasterKeyID: in.B2KeyID,
@@ -244,7 +352,7 @@ func (s *Server) handleDrillRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSnapshots(w http.ResponseWriter, r *http.Request) {
-	snaps, err := s.Engine.ListSnapshots(r.Context())
+	snaps, err := s.Engine.ListSnapshots(r.Context(), genParam(r.URL.Query().Get("generation")))
 	if err != nil {
 		jsonErr(w, 500, err)
 		return
@@ -259,7 +367,7 @@ func (s *Server) handleRestoreFile(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 400, fmt.Errorf("snapshot and path are required"))
 		return
 	}
-	data, err := s.Engine.RestoreFile(r.Context(), snap, path)
+	data, err := s.Engine.RestoreFile(r.Context(), genParam(r.URL.Query().Get("generation")), snap, path)
 	if err != nil {
 		jsonErr(w, 500, err)
 		return
@@ -275,6 +383,8 @@ func (s *Server) handleRestoreModule(w http.ResponseWriter, r *http.Request) {
 		Module   string `json:"module"`
 		// Confirm must equal the module name, typed by a human (§6 T1).
 		Confirm string `json:"confirm"`
+		// Generation to restore from; 0 = active.
+		Generation int `json:"generation"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		jsonErr(w, 400, err)
@@ -289,7 +399,7 @@ func (s *Server) handleRestoreModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.busy.Unlock()
-	res, err := s.Engine.RestoreModule(r.Context(), in.Snapshot, in.Module)
+	res, err := s.Engine.RestoreModule(r.Context(), in.Generation, in.Snapshot, in.Module)
 	if err != nil {
 		jsonErr(w, 500, err)
 		return
@@ -314,6 +424,163 @@ func (s *Server) handleEvidence(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 	jsonOut(w, 200, out)
+}
+
+// genParam parses ?generation=N (empty/invalid = 0 = active).
+func genParam(v string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// b2Body is the shared JSON shape for B2 test/change/start-over.
+type b2Body struct {
+	// Mode: "key-only" | "new-generation" (change); "existing" |
+	// "provision" | "keep" | "none" (start over); test accepts all.
+	Mode        string `json:"mode"`
+	Bucket      string `json:"b2Bucket"`
+	KeyID       string `json:"b2KeyId"`
+	Key         string `json:"b2Key"`
+	AllowDelete bool   `json:"b2AllowDelete"`
+}
+
+// input maps the body to an engine B2Input. For new-generation the bucket
+// decides: a name means existing-bucket adoption, none means a master key
+// that provisions a new locked bucket (the same rule as setup).
+func (b b2Body) input() engine.B2Input {
+	in := engine.B2Input{Mode: b.Mode, Bucket: strings.TrimSpace(b.Bucket), KeyID: b.KeyID, Key: b.Key, AllowDelete: b.AllowDelete}
+	if b.Mode == "new-generation" || b.Mode == "new-bucket" {
+		in.Mode = engine.B2ModeProvision
+		if in.Bucket != "" {
+			in.Mode = engine.B2ModeExisting
+		}
+	}
+	return in
+}
+
+func (s *Server) handleB2Test(w http.ResponseWriter, r *http.Request) {
+	var in b2Body
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	res, err := s.Engine.TestB2(r.Context(), in.input())
+	if err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	jsonOut(w, 200, res)
+}
+
+func (s *Server) handleB2Change(w http.ResponseWriter, r *http.Request) {
+	var in b2Body
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	switch in.Mode {
+	case "key-only":
+		res, err := s.Engine.ChangeB2Key(r.Context(), in.KeyID, in.Key, in.AllowDelete)
+		if err != nil {
+			jsonErr(w, 400, err)
+			return
+		}
+		jsonOut(w, 200, res)
+	case "new-generation", "new-bucket":
+		n, err := s.Engine.NewB2Generation(r.Context(), in.input())
+		if err != nil {
+			jsonErr(w, 400, err)
+			return
+		}
+		jsonOut(w, 200, map[string]any{"generation": n, "next": "download the new Recovery Kit, print it, and type its activation code; backups continue on the current generation until then"})
+	default:
+		jsonErr(w, 400, fmt.Errorf("mode must be \"key-only\" or \"new-generation\""))
+	}
+}
+
+func (s *Server) handleTargetLocal(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	// Turning local on runs restic init — don't race a backup.
+	if !s.busy.TryLock() {
+		jsonErr(w, 409, fmt.Errorf("a backup, drill, or restore is running — try again when it finishes"))
+		return
+	}
+	defer s.busy.Unlock()
+	if err := s.Engine.SetLocal(r.Context(), in.Enabled); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	jsonOut(w, 200, map[string]bool{"enabled": in.Enabled})
+}
+
+func (s *Server) handleTargetB2(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enabled bool   `json:"enabled"`
+		Confirm string `json:"confirm"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	if err := s.Engine.SetB2Enabled(in.Enabled, in.Confirm); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	jsonOut(w, 200, map[string]bool{"enabled": in.Enabled})
+}
+
+func (s *Server) handleSchedule(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BackupAt    string `json:"backupAt"`
+		DrillDay    int    `json:"drillDay"`
+		KeepDaily   int    `json:"keepDaily"`
+		KeepWeekly  int    `json:"keepWeekly"`
+		KeepMonthly int    `json:"keepMonthly"`
+		Reset       bool   `json:"reset"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	eff, err := s.Engine.SetSchedule(engine.ScheduleInput{BackupAt: in.BackupAt, DrillDay: in.DrillDay,
+		KeepDaily: in.KeepDaily, KeepWeekly: in.KeepWeekly, KeepMonthly: in.KeepMonthly, Reset: in.Reset})
+	if err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	jsonOut(w, 200, eff)
+}
+
+func (s *Server) handleStartOver(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		b2Body
+		Confirm          string `json:"confirm"`
+		FirmName         string `json:"firmName"`
+		NotifyEmail      string `json:"notifyEmail"`
+		Local            *bool  `json:"local"`
+		ConfirmNoOffsite string `json:"confirmNoOffsite"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	n, err := s.Engine.StartOver(r.Context(), engine.StartOverInput{
+		Confirm: in.Confirm, FirmName: in.FirmName, NotifyEmail: in.NotifyEmail,
+		B2: in.b2Body.input(), Local: in.Local, ConfirmNoOffsite: in.ConfirmNoOffsite,
+	})
+	if err != nil {
+		jsonErr(w, 400, err)
+		return
+	}
+	jsonOut(w, 200, map[string]any{"generation": n, "next": "download the new Recovery Kit, print it, and type its activation code; backups continue on the current generation until then"})
 }
 
 func tail(rs []state.RunRecord, n int) []state.RunRecord {

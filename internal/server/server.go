@@ -93,6 +93,11 @@ func (s *Server) status() map[string]any {
 	st := s.Engine.Store.View()
 	lt := s.Engine.LocalTarget()
 	hs := health.Evaluate(st, lt.Enabled, time.Now())
+	if lt.Enabled && lt.SameDiskAsState {
+		// Not a health problem (it still protects against mistakes), so no
+		// level change — just say what the copy does not protect against.
+		hs.Warnings = append(hs.Warnings, "The local backup folder is on the appliance's own disk (no separate drive is mounted there). It helps undo mistakes, but if this disk fails the local copy is lost with it. Mount a USB drive or NAS share at the local folder to fix this.")
+	}
 	out := map[string]any{
 		"health":     hs,
 		"firmName":   st.FirmName,
@@ -159,7 +164,8 @@ func targetsStatus(st *state.State, lt engine.LocalTargetInfo) map[string]any {
 	return map[string]any{
 		"local": map[string]any{
 			"enabled": lt.Enabled, "available": lt.Available, "path": lt.Path, "source": lt.Source,
-			"lastSuccess": lastOK["local"],
+			"sameDiskAsState": lt.SameDiskAsState,
+			"lastSuccess":     lastOK["local"],
 		},
 		"b2": map[string]any{
 			"enabled":     gen.HasB2() && !gen.B2Off,

@@ -126,11 +126,15 @@ type LocalTargetInfo struct {
 	Enabled bool   `json:"enabled"`
 	// Available: the folder exists in the container (mounted).
 	Available bool `json:"available"`
+	// SameDiskAsState: the fixed appliance folder has no disk of its own
+	// mounted — backups there sit on the appliance's own disk, which
+	// protects against mistakes but not against that disk failing.
+	SameDiskAsState bool `json:"sameDiskAsState"`
 }
 
 // LocalTarget resolves the local destination: env path wins over the
-// fixed appliance mount; the switch in state wins over the legacy rule
-// (on exactly when the env path is set).
+// fixed appliance mount; the switch in state wins over the default rule
+// (see localEffective).
 func (e *Engine) LocalTarget() LocalTargetInfo {
 	st := e.Store.View()
 	lt := LocalTargetInfo{Path: e.Cfg.LocalRepoDir, Source: "env"}
@@ -143,10 +147,34 @@ func (e *Engine) LocalTarget() LocalTargetInfo {
 			lt.Available = true
 		}
 	}
+	if lt.Available && lt.Source == "fixed" {
+		if same, err := sameFS(lt.Path, e.Cfg.StateDir); err == nil && same {
+			lt.SameDiskAsState = true
+		}
+	}
 	return lt
 }
 
-// localEffective: override (if given) > state switch > legacy env rule.
+// fixedDiskReady: the appliance's fixed local folder has its own disk
+// mounted (a different filesystem from the state folder) and this
+// process can write to it.
+func (e *Engine) fixedDiskReady() bool {
+	path := e.Cfg.LocalRepoFixed
+	if path == "" {
+		return false
+	}
+	if fi, err := os.Stat(path); err != nil || !fi.IsDir() {
+		return false
+	}
+	same, err := sameFS(path, e.Cfg.StateDir)
+	return err == nil && !same && writableDir(path)
+}
+
+// localEffective: override (if given) > state switch > default. The
+// default is on when VIBE_BACKUP_LOCAL_REPO is set (standalone installs),
+// or when the appliance's fixed folder has a writable disk of its own
+// mounted (owner decision 2026-12-06). A bare folder on the appliance's
+// own disk stays off until the operator turns it on.
 func (e *Engine) localEffective(st *state.State, override *bool) bool {
 	path := e.Cfg.LocalRepoDir
 	if path == "" {
@@ -161,7 +189,10 @@ func (e *Engine) localEffective(st *state.State, override *bool) bool {
 	if st.LocalEnabled != nil {
 		return *st.LocalEnabled
 	}
-	return e.Cfg.LocalRepoDir != ""
+	if e.Cfg.LocalRepoDir != "" {
+		return true
+	}
+	return e.fixedDiskReady()
 }
 
 func (e *Engine) checkLocalAvailable() error {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -71,7 +72,7 @@ func (e *Engine) tick(ctx context.Context, now time.Time) {
 	}
 
 	// B2 health, every 6h — the active generation's write key.
-	if g := ActiveGeneration(&st); g.HasB2() && !g.B2Off && now.Sub(st.LastB2HealthOK) > 6*time.Hour {
+	if g := ActiveGeneration(&st); g.HasB2() && !g.B2Off && now.Sub(st.LastB2HealthOK) > 6*time.Hour && now.Sub(st.LastB2HealthCheck) > 15*time.Minute {
 		e.CheckB2Health(ctx)
 	}
 
@@ -97,16 +98,42 @@ func (e *Engine) CheckB2Health(ctx context.Context) {
 	if !g.HasB2() || g.B2KeyID == "" {
 		return
 	}
-	h := b2.New(e.Cfg.B2API).CheckHealth(ctx, g.B2KeyID, sec.Gen(g.Number).B2AppKey)
+	gs := sec.Gen(g.Number)
+	h := b2.New(e.Cfg.B2API).CheckHealth(ctx, g.B2KeyID, gs.B2AppKey)
+
+	// The printed kit's restore key: a firm that deletes it in Backblaze
+	// (no key swap here) would otherwise learn only in a disaster that the
+	// paper kit can't reach B2. Only a 401 marks the kit stale — an outage
+	// or a suspended account says nothing about the key itself.
+	kitRejected := false
+	switch {
+	case gs.RestoreKeyID == "" || g.KitConfirmedAt.IsZero() || g.KitStale:
+	case gs.RestoreKeyID == g.B2KeyID:
+		kitRejected = h.Problem == "unauthorized"
+	default:
+		kitRejected = b2.KeyRejected(b2.New(e.Cfg.B2API).Authorize(ctx, gs.RestoreKeyID, gs.RestoreKey))
+	}
+
 	e.Store.Mutate(func(st *state.State, _ *state.Secrets) error {
+		st.LastB2HealthCheck = time.Now().UTC()
 		if h.OK {
 			st.LastB2HealthOK = time.Now().UTC()
 			st.LastB2HealthProblem = ""
 		} else {
 			st.LastB2HealthProblem = h.Problem
 		}
+		if kitRejected {
+			if cur := st.Generation(g.Number); cur != nil {
+				cur.KitStale = true
+			}
+		}
 		return nil
 	})
+	if kitRejected {
+		e.Evidence("kit-key-rejected", false, fmt.Sprintf("generation %d: Backblaze rejects the restore key printed on the Recovery Kit (%s)", g.Number, gs.RestoreKeyID))
+		e.Alert("kit-stale", "Vibe Backup: your printed Recovery Kit no longer works",
+			"Backblaze rejects the key printed on your Recovery Kit — it was probably deleted in the Backblaze console. Backups still run, but the paper kit can no longer restore from Backblaze after a disaster.\n\nFix: open the console's Backup page, Backblaze B2 section, issue a new Recovery Kit, print it, and confirm it with its six-word code.")
+	}
 	if !h.OK {
 		e.Evidence("b2-health", false, h.Problem+": "+h.Detail)
 		switch h.Problem {

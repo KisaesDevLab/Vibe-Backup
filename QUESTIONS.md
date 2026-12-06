@@ -4,38 +4,6 @@ Open decisions for the user. Resolved items move to the bottom with their answer
 
 ## Open
 
-- **Stale-kit detection is only at key-swap time (2026-12-06).** When the
-  operator replaces the B2 key, the sidecar tries the restore key printed
-  on the kit and marks the kit stale if Backblaze rejects it. If the firm
-  deletes that key LATER (no swap), nothing notices until a disaster.
-  Option: the 6-hourly B2 health probe also authorizes with the kit's
-  restore key (one extra authorize call) and raises the same
-  "issue a new kit" warning. Recommend yes; not done without a decision.
-- **Write-probe objects (2026-12-06).** Every B2 Test/Change/setup writes
-  one ~60-byte object under `vibe-backup-probe/` in the bucket. Under
-  compliance Object Lock it cannot be deleted for 90 days. Harmless
-  (outside every restic `genN` prefix), but visible in the bucket. Accept,
-  or drop the upload half of the probe (authorize + capabilities + list
-  only)?
-- **No downgrade after the credential migration (2026-12-06).** Opening
-  state with this build moves the top-level B2 key fields onto each
-  generation and clears them. An older image would then find no B2 key and
-  fail every off-site backup. Options: accept (document "no rollback past
-  this version"), or keep mirroring the active generation's key into the
-  legacy top-level fields for one or two releases.
-- **Local folder default on the appliance mount (2026-12-06).** With no
-  `VIBE_BACKUP_LOCAL_REPO`, the fixed mount `/var/lib/vibe-backup-local`
-  starts OFF and the operator turns it on (the wizard offers a checkbox
-  when the mount exists). Should it instead default ON when the mount is
-  present and writable? Vibe-Appliance must add the bind mount (owner is
-  doing this) — until then the switch reports "no local folder is
-  connected".
-- **Generation numbering after a replaced pending kit (2026-12-06).** A
-  pending, unconfirmed generation that is replaced (setup re-run, B2
-  change, start over) is discarded and its number is not reused, so a
-  first-ever kit can print "Generation 2". Chosen so two different paper
-  kits never share a number; say if you'd rather reuse the number.
-
 - **Appliance EXTRA_PATHS vs non-root (BK-10a residue).** The build plan's §3
   non-module items include the env files and Caddy's cert store, but on the
   appliance those trees are root-600 while this sidecar is non-root by policy
@@ -53,6 +21,35 @@ Open decisions for the user. Resolved items move to the bottom with their answer
 
 ## Resolved (2026-12-06)
 
+- **Stale-kit detection (recommendation applied).** The 6-hourly B2 health probe now
+  also authorizes with the active generation's printed restore key (or,
+  when the kit prints the write key itself, reads the write key's result).
+  A 401 marks the kit stale: the same "issue a new Recovery Kit" warning
+  plus a `kit-stale` alert email. Outages and suspended accounts never
+  mark a kit stale. A failing probe now retries every 15 minutes instead
+  of on every 30-second tick (`lastB2HealthCheck`).
+- **Write-probe objects (recommendation applied: accept).** Each B2 Test/Change/setup still
+  leaves one ~60-byte object under `vibe-backup-probe/`, locked 90 days.
+- **Downgrade after the credential migration (recommendation applied: keep rollback
+  working).** Every write of state.json/secrets.json also fills the old
+  top-level fields (`b2KeyId`, `b2AccountId`, `b2KeyCanDelete`,
+  `b2AppKey`, `restoreKeyId`, `restoreKey`) from the newest B2
+  generation, so an older image after a self-update rollback still backs
+  up to B2. Opening files an older image rewrote (it drops the
+  per-generation fields) restores them from that mirror; a generation that
+  still has its own credentials is never overwritten. Limit: after such a
+  rollback, a retired generation in a DIFFERENT bucket/account gets the
+  current key and can't be read until re-keyed. Remove the mirror
+  (`withLegacyMirror`) once no rollback target predates 2026-12-06.
+- **Local folder default (recommendation applied: on when it is a real disk).** With no
+  `VIBE_BACKUP_LOCAL_REPO` and no operator choice, the fixed mount
+  `/var/lib/vibe-backup-local` is ON when it is writable AND on a
+  different filesystem from the state folder (a USB drive or NAS share is
+  mounted there on the host). A bare folder on the appliance's own disk
+  stays off; if the operator turns it on, status says "on the appliance's
+  own disk" and adds a warning. The operator's switch always wins.
+- **Generation numbering (recommendation applied: accept).** A replaced pending generation's
+  number is not reused, so a first kit can print "Generation 2".
 - **Post-setup management overrides design rule 1 (owner decision,
   2026-12-06).** Design rule 1 ("the operator makes no backup decisions":
   no schedule choice, no retention math, no bucket configuration) is

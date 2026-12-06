@@ -800,3 +800,88 @@ func TestBackupGateWithPendingKit(t *testing.T) {
 		t.Fatal("a pending second kit must not stop backups")
 	}
 }
+
+// ---- Q4: local default on a separate disk ----
+
+func TestLocalDefaultsOnForSeparateDisk(t *testing.T) {
+	e := mgmtEngine(t, nil)
+	orig := sameFS
+	t.Cleanup(func() { sameFS = orig })
+
+	// Same filesystem as the state folder (nothing mounted): off, flagged.
+	sameFS = func(a, b string) (bool, error) { return true, nil }
+	if lt := e.LocalTarget(); lt.Enabled || !lt.SameDiskAsState {
+		t.Fatalf("bare folder on the boot disk must start off and be flagged: %+v", lt)
+	}
+
+	// A disk of its own mounted there: on by default, not flagged.
+	sameFS = func(a, b string) (bool, error) { return false, nil }
+	if lt := e.LocalTarget(); !lt.Enabled || lt.SameDiskAsState {
+		t.Fatalf("separate writable disk must default on: %+v", lt)
+	}
+
+	// The operator's switch still wins.
+	off := false
+	e.Store.Mutate(func(st *state.State, _ *state.Secrets) error { st.LocalEnabled = &off; return nil })
+	if e.LocalTarget().Enabled {
+		t.Fatal("the operator's switch overrides the default")
+	}
+
+	// Not mounted at all: off.
+	e.Store.Mutate(func(st *state.State, _ *state.Secrets) error { st.LocalEnabled = nil; return nil })
+	e.Cfg.LocalRepoFixed = filepath.Join(t.TempDir(), "missing")
+	if e.LocalTarget().Enabled {
+		t.Fatal("a missing folder must not default on")
+	}
+}
+
+// ---- Q1: the health probe also checks the printed kit's key ----
+
+func TestHealthProbeFlagsDeletedKitKey(t *testing.T) {
+	f := newFakeB2(t)
+	f.setBucket("firm-bkt", true)
+	f.addKey("K1", "s1", "acct")
+	f.addKey("R1", "rs1", "acct")
+	e := mgmtEngine(t, f)
+	setupExisting(t, e, "firm-bkt", "K1", "s1")
+	// Give the kit a separate read-only key, as master-key setups do.
+	e.Store.Mutate(func(st *state.State, sec *state.Secrets) error {
+		gs := sec.Gen(1)
+		gs.RestoreKeyID, gs.RestoreKey = "R1", "rs1"
+		sec.SetGen(1, gs)
+		st.Generations[0].KitKeyIsWriteKey = false
+		return nil
+	})
+	ctx := context.Background()
+
+	e.CheckB2Health(ctx)
+	st := e.Store.View()
+	if st.Generations[0].KitStale || st.LastB2HealthProblem != "" || st.LastB2HealthCheck.IsZero() {
+		t.Fatalf("working keys: no warning, attempt recorded: %+v", st)
+	}
+
+	f.revoke("R1") // the firm deleted the kit's key in Backblaze
+	e.CheckB2Health(ctx)
+	st = e.Store.View()
+	if !st.Generations[0].KitStale {
+		t.Fatal("a rejected kit key must mark the kit stale")
+	}
+	if st.LastB2HealthProblem != "" {
+		t.Fatalf("the write key still works; health must stay OK: %q", st.LastB2HealthProblem)
+	}
+}
+
+func TestHealthProbeKitKeyIsWriteKey(t *testing.T) {
+	f := newFakeB2(t)
+	f.setBucket("firm-bkt", true)
+	f.addKey("K1", "s1", "acct")
+	e := mgmtEngine(t, f)
+	setupExisting(t, e, "firm-bkt", "K1", "s1")
+
+	f.revoke("K1")
+	e.CheckB2Health(context.Background())
+	st := e.Store.View()
+	if st.LastB2HealthProblem != "unauthorized" || !st.Generations[0].KitStale {
+		t.Fatalf("one key for both: a rejected write key also stales the kit: %+v", st)
+	}
+}

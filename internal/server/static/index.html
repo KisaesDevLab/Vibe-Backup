@@ -293,7 +293,7 @@ function b2InfoHTML(d) {
 
 function targetsHTML(d) {
   const t = d.targets||{}, l = t.local||{}, b = t.b2||{};
-  const lstate = l.enabled ? "On" : (l.available ? "Off" : "Off — no local folder is connected");
+  const lstate = l.enabled ? (l.sameDiskAsState ? "On — on the appliance's own disk" : "On") : (l.available ? "Off" : "Off — no local folder is connected");
   const bstate = b.configured ? (b.enabled ? "On" : "<strong>Off — no off-site copy</strong>") : "Not connected";
   return `<table><tr><th>Where</th><th>Status</th><th>Last good copy</th><th></th></tr>
     <tr><td>Local folder <span class="mut mono">${esc(l.path||"")}</span></td><td>${lstate}</td><td>${when(l.lastSuccess)}</td>

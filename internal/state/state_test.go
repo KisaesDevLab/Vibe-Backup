@@ -68,12 +68,15 @@ func TestMigrateLegacySingleCredential(t *testing.T) {
 		t.Fatal("unrelated fields must survive")
 	}
 
-	// Durable: the files on disk are already migrated, and re-opening is a no-op.
+	// Durable: the files on disk are already migrated (per-generation
+	// credentials written), and re-opening is a no-op.
 	raw, _ := os.ReadFile(filepath.Join(dir, "state.json"))
-	var top map[string]any
+	var top struct {
+		Generations []map[string]any `json:"generations"`
+	}
 	json.Unmarshal(raw, &top)
-	if _, ok := top["b2KeyId"]; ok {
-		t.Fatal("state.json still carries the top-level key id")
+	if len(top.Generations) == 0 || top.Generations[0]["b2KeyId"] != "K-legacy" {
+		t.Fatal("state.json must carry per-generation key ids")
 	}
 	if !strings.Contains(string(raw), `"verificationCode"`) {
 		t.Fatal("verificationCode must stay top-level (e2e reads it)")
@@ -81,8 +84,8 @@ func TestMigrateLegacySingleCredential(t *testing.T) {
 	rawSec, _ := os.ReadFile(filepath.Join(dir, "secrets.json"))
 	var secTop map[string]any
 	json.Unmarshal(rawSec, &secTop)
-	if _, ok := secTop["b2AppKey"]; ok {
-		t.Fatal("secrets.json still has the legacy top-level key")
+	if _, ok := secTop["generations"]; !ok {
+		t.Fatal("secrets.json must carry per-generation secrets")
 	}
 	if fi, _ := os.Stat(filepath.Join(dir, "secrets.json")); fi.Mode().Perm() != 0o600 {
 		t.Fatalf("secrets.json mode %v, want 0600", fi.Mode().Perm())
@@ -198,5 +201,69 @@ func TestMutateErrorIsAtomic(t *testing.T) {
 	})
 	if err == nil || s.View().FirmName != "A" || s.SecretsView().Passphrases["9"] != "" {
 		t.Fatal("failed mutation leaked into state")
+	}
+}
+
+// Rollback safety: the files keep the legacy top-level fields as a mirror
+// of the newest B2 generation's key, so an image from before per-generation
+// credentials still backs up to B2 after a self-update rollback.
+func TestPersistMirrorsLegacyFields(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := Open(dir)
+	s.Mutate(func(st *State, sec *Secrets) error {
+		st.Generations = []Generation{
+			{Number: 1, B2Bucket: "old-bkt", B2Prefix: "gen1", B2KeyID: "K1", B2AccountID: "A1"},
+			{Number: 2, B2Bucket: "new-bkt", B2Prefix: "gen2", B2KeyID: "K2", B2AccountID: "A2"},
+			{Number: 3}, // local-only: never mirrored
+		}
+		sec.Passphrases["1"], sec.Passphrases["2"] = "p1", "p2"
+		sec.SetGen(1, GenSecrets{B2AppKey: "APP1", RestoreKeyID: "R1", RestoreKey: "RK1"})
+		sec.SetGen(2, GenSecrets{B2AppKey: "APP2", RestoreKeyID: "R2", RestoreKey: "RK2"})
+		return nil
+	})
+	var top map[string]any
+	raw, _ := os.ReadFile(filepath.Join(dir, "state.json"))
+	json.Unmarshal(raw, &top)
+	if top["b2KeyId"] != "K2" || top["b2AccountId"] != "A2" {
+		t.Fatalf("state.json legacy mirror = %v/%v, want K2/A2", top["b2KeyId"], top["b2AccountId"])
+	}
+	var secTop map[string]any
+	rawSec, _ := os.ReadFile(filepath.Join(dir, "secrets.json"))
+	json.Unmarshal(rawSec, &secTop)
+	if secTop["b2AppKey"] != "APP2" || secTop["restoreKeyId"] != "R2" || secTop["restoreKey"] != "RK2" {
+		t.Fatalf("secrets.json legacy mirror wrong: %v", secTop)
+	}
+	if v := s.View(); v.LegacyB2KeyID != "" {
+		t.Fatal("the mirror must not leak into memory")
+	}
+
+	// Re-opening the mirrored files changes nothing and overwrites no
+	// generation's own credentials.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := s2.View()
+	if g := v2.Generation(1); g.B2KeyID != "K1" || s2.SecretsView().Gen(1).B2AppKey != "APP1" {
+		t.Fatalf("gen 1 credentials overwritten by the mirror: %+v", g)
+	}
+}
+
+// After a rollback, the older image rewrites both files without the
+// per-generation fields it doesn't know. Opening them again restores the
+// credentials from the mirror it kept.
+func TestReopenAfterOlderImageRewrite(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir,
+		`{"gate":"active","generations":[{"number":1,"createdAt":"2026-01-01T00:00:00Z","kitConfirmedAt":"2026-01-02T00:00:00Z","b2Bucket":"bkt","b2Prefix":"gen1"}],"b2KeyId":"K2","b2AccountId":"A2"}`,
+		`{"passphrases":{"1":"p1"},"b2AppKey":"APP2","restoreKeyId":"R2","restoreKey":"RK2"}`)
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := s.View()
+	g := v.Generation(1)
+	if g.B2KeyID != "K2" || g.B2AccountID != "A2" || s.SecretsView().Gen(1).B2AppKey != "APP2" {
+		t.Fatalf("credentials not recovered from the mirror: %+v", g)
 	}
 }

@@ -53,12 +53,17 @@ the console's Backup page has a management section:
 - **Backblaze key replaced?** *Backblaze B2 → Replace the key*: enter the
   new key ID and key, press **Test**, then **Replace key**. Same bucket,
   no new kit. If your Recovery Kit printed the old key and Backblaze no
-  longer accepts it, the page says so — then choose **Issue a new Recovery
+  longer accepts it, the page says so (it also checks the kit's key every
+  six hours, so deleting it in Backblaze later is caught too) — then choose **Issue a new Recovery
   Kit** (same bucket, new key), print it, and confirm it.
 - **Different bucket or Backblaze account?** *Issue a new Recovery Kit*.
   Backups keep going as before until you confirm the new kit; the old
   backups stay restorable for 90 days (Restore → "Backups from").
-- **Where backups go:** turn the local backup folder on or off; turning
+- **Where backups go:** turn the local backup folder on or off. On the
+  appliance it switches on by itself when a USB drive or NAS share is
+  mounted at `/opt/vibe/data/apps/vibe-backup/local`; without one it stays
+  off, and if you turn it on anyway the page warns that the copy sits on
+  the appliance's own disk. Turning
   Backblaze off needs you to type a confirmation and leaves a permanent
   warning, because then nothing is off-site.
 - **Schedule:** backup time, drill day, and how many local copies to keep.

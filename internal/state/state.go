@@ -129,14 +129,19 @@ type State struct {
 	VerificationCode string        `json:"verificationCode,omitempty"`
 	LastBackups      []RunRecord   `json:"lastBackups,omitempty"`
 	LastDrills       []DrillRecord `json:"lastDrills,omitempty"`
-	// Legacy single-credential fields (pre 2026-12-06). Read for migration
-	// only — Open moves them onto every B2 generation and clears them.
+	// Legacy single-credential fields (pre 2026-12-06). Open copies them
+	// onto any B2 generation without credentials of its own and clears
+	// them in memory; persist writes them back as a mirror of the newest
+	// B2 generation's key (withLegacyMirror) for rollback safety.
 	LegacyB2KeyID        string `json:"b2KeyId,omitempty"`
 	LegacyB2KeyCanDelete bool   `json:"b2KeyCanDelete,omitempty"`
 	LegacyB2AccountID    string `json:"b2AccountId,omitempty"`
 	// LastB2Health* describe the ACTIVE generation's write key.
 	LastB2HealthOK      time.Time `json:"lastB2HealthOk,omitzero"`
 	LastB2HealthProblem string    `json:"lastB2HealthProblem,omitempty"`
+	// LastB2HealthCheck is the last attempt, pass or fail: a failing
+	// account is re-probed every 15 minutes, not on every scheduler tick.
+	LastB2HealthCheck time.Time `json:"lastB2HealthCheck,omitzero"`
 	// DrillCounter counts drills ever run — drives the rotating B2
 	// read-data subset (n/10) so every byte is verified over ~10 months.
 	DrillCounter int `json:"drillCounter,omitempty"`
@@ -190,7 +195,8 @@ type Secrets struct {
 	Passphrases map[string]string `json:"passphrases"`
 	// Gens holds each generation's B2 secrets, keyed by generation number.
 	Gens map[string]GenSecrets `json:"generations,omitempty"`
-	// Legacy single-credential fields (pre 2026-12-06), migration input only.
+	// Legacy single-credential fields (pre 2026-12-06): migration input on
+	// Open, rollback mirror on persist (see withLegacyMirror).
 	LegacyB2AppKey     string `json:"b2AppKey,omitempty"`
 	LegacyRestoreKeyID string `json:"restoreKeyId,omitempty"`
 	LegacyRestoreKey   string `json:"restoreKey,omitempty"`
@@ -246,12 +252,18 @@ func Open(dir string) (*Store, error) {
 	return s, nil
 }
 
-// migrate moves pre-2026-12-06 single-credential fields onto every
-// generation that has a bucket. Before per-generation credentials every
-// generation shared one bucket and one key (Rotate copied the bucket), so
-// copying to all of them is exact. Each file is handled independently —
+// migrate copies pre-2026-12-06 single-credential fields onto every
+// generation that has a bucket but no credentials of its own. Two things
+// leave state like that: a file written before per-generation credentials
+// (every generation shared one bucket and one key — Rotate copied the
+// bucket — so copying to all of them is exact), and a file rewritten by an
+// older image after a self-update rollback (it drops the per-generation
+// fields it doesn't know and keeps the legacy ones, which persist
+// mirrors). A generation that already has credentials is never
+// overwritten. The legacy fields are always cleared in memory; persist
+// writes them back as a mirror. Each file is handled independently —
 // Mutate writes state.json then secrets.json, so a crash can leave either
-// one in the old shape. Returns whether anything changed.
+// one in the old shape. Returns whether a generation gained credentials.
 func migrate(st *State, sec *Secrets) bool {
 	changed := false
 	if st.LegacyB2KeyID != "" || st.LegacyB2AccountID != "" || st.LegacyB2KeyCanDelete {
@@ -268,9 +280,9 @@ func migrate(st *State, sec *Secrets) bool {
 				restoreID = sec.Gen(g.Number).RestoreKeyID
 			}
 			g.KitKeyIsWriteKey = restoreID != "" && restoreID == g.B2KeyID
+			changed = true
 		}
 		st.LegacyB2KeyID, st.LegacyB2AccountID, st.LegacyB2KeyCanDelete = "", "", false
-		changed = true
 	}
 	if sec.LegacyB2AppKey != "" || sec.LegacyRestoreKeyID != "" || sec.LegacyRestoreKey != "" {
 		legacy := GenSecrets{B2AppKey: sec.LegacyB2AppKey, RestoreKeyID: sec.LegacyRestoreKeyID, RestoreKey: sec.LegacyRestoreKey}
@@ -287,18 +299,39 @@ func migrate(st *State, sec *Secrets) bool {
 				continue
 			}
 			sec.SetGen(g.Number, legacy)
+			changed = true
 		}
 		sec.LegacyB2AppKey, sec.LegacyRestoreKeyID, sec.LegacyRestoreKey = "", "", ""
-		changed = true
 	}
 	return changed
 }
 
+// withLegacyMirror returns copies of st and sec whose legacy top-level
+// fields carry the newest B2 generation's credentials — the generation
+// and the single key an image from before 2026-12-06 backs up with. This
+// keeps off-site backups working if a self-update rolls back to such an
+// image. Remove once no supported rollback target predates
+// per-generation keys.
+func withLegacyMirror(st State, sec Secrets) (State, Secrets) {
+	for i := len(st.Generations) - 1; i >= 0; i-- {
+		g := st.Generations[i]
+		if !g.HasB2() || g.B2KeyID == "" {
+			continue
+		}
+		gs := sec.Gen(g.Number)
+		st.LegacyB2KeyID, st.LegacyB2AccountID, st.LegacyB2KeyCanDelete = g.B2KeyID, g.B2AccountID, g.B2KeyCanDelete
+		sec.LegacyB2AppKey, sec.LegacyRestoreKeyID, sec.LegacyRestoreKey = gs.B2AppKey, gs.RestoreKeyID, gs.RestoreKey
+		break
+	}
+	return st, sec
+}
+
 func (s *Store) persist() error {
-	if err := writeJSON(filepath.Join(s.dir, "state.json"), &s.state, 0o644); err != nil {
+	st, sec := withLegacyMirror(s.state, s.secrets)
+	if err := writeJSON(filepath.Join(s.dir, "state.json"), &st, 0o644); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(s.dir, "secrets.json"), &s.secrets, 0o600)
+	return writeJSON(filepath.Join(s.dir, "secrets.json"), &sec, 0o600)
 }
 
 // View returns a copy of the current state for reading.

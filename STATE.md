@@ -1,5 +1,67 @@
 # State
 
+## 2026-12-06 — post-setup management (owner override of design rule 1)
+
+Owner asked for B2 changes after setup (immediate need: a key was
+replaced), target switches, editable schedule/local retention, and a
+guarded start over. Decided entry in QUESTIONS.md; branch
+`feat/backup-management` (not pushed).
+
+- **Per-generation B2 credentials.** Account id, bucket, write key id
+  (state) and write key + restore key (secrets.json, keyed by generation)
+  now live on each generation. `state.Open` migrates the old top-level
+  fields onto every B2 generation (they all shared one key before),
+  handling state.json and secrets.json independently (Mutate is not
+  atomic across the two) and persisting at once. Backup, drill, restore,
+  health probe, kit and status all read the generation's own credentials.
+  `ExpireOldPassphrases` drops passphrase AND keys together, only past
+  90+30 days after retirement.
+- **B2 key-only swap** (`POST /api/b2/change` mode `key-only`): setup's
+  rules (Object Lock bucket, no delete without override, same account)
+  plus a real write+list probe (`b2.ProbeWriteList`, object under
+  `vibe-backup-probe/`, outside every genN prefix). Applies to every
+  unexpired generation that shared the old key. Because the
+  existing-bucket setup prints the SAME key on the kit, the swap tries the
+  kit's restore key: rejected → `KitStale`, persistent warning + "issue a
+  new kit" action. A pending kit carrying the old key is re-keyed and its
+  six-word code changes.
+- **New generation for B2** (`mode new-generation`: different bucket or
+  account, or a fresh kit in the same bucket) and **start over**
+  (`POST /api/start-over`, typed "start over"; B2 keep/existing/
+  provision/none; local choice; firm name) both issue a new generation
+  behind the gate. A pending unconfirmed generation is replaced under a new
+  number; annual rotation still refuses to stack.
+- **Targets**: local switch (`POST /api/targets/local`) — env
+  `VIBE_BACKUP_LOCAL_REPO` wins, else the fixed appliance mount
+  `/var/lib/vibe-backup-local`; turning on runs `restic init` for the
+  active generation with its passphrase. B2 pause (`POST /api/targets/b2`)
+  needs typed "no off-site backups" and a working local target; keys are
+  kept so B2 snapshots stay restorable. Last good copy per destination in
+  status.
+- **Schedule** (`POST /api/schedule`): backup time, drill day 1-28, local
+  keep daily ≥1/weekly/monthly; in state.json over env defaults; re-read
+  every scheduler tick; a window already past at change time doesn't fire
+  immediately. B2 retention shown read-only.
+- **Restore by generation**: `?generation=N` on snapshots/file restore,
+  `generation` in module restore; local preferred but falls back to B2
+  when local has no snapshots (fresh local target) — the drill too.
+- **Bugs fixed on the way:** backups refused whenever `Gate != active`, so
+  a pending rotation kit STOPPED backups despite D-4's documented
+  behaviour (now: any confirmed kit opens the gate); re-running setup
+  before confirmation appended a second "generation 1" (secret-key
+  collision); ConfirmKit only retired index len-2; scheduler rewrote
+  state.json every 30 s via ExpireOldPassphrases.
+- **Verified:** go vet + go test (all packages; new tests for migration,
+  key swap + refusals + stale kit, new-bucket rotation keeping the old
+  generation restorable with its own credentials, local on/off, schedule
+  validation + scheduler pickup, start over, no secrets in /api/status,
+  server-side typed confirmations); e2e extended and passing (start over
+  local-only, backup while kit pending lands in gen 1, gen 2 after
+  confirm, T0 restore from retired gen 1); image 33.7 MB.
+- **Not verified:** nothing touched live Backblaze. Upload/list probe
+  shapes follow backblaze.com/apidocs (checked 2026-12-06) but ran only
+  against fakes. The UI was syntax-checked, not clicked through.
+
 ## 2026-08-30 (later) — Filer stripped; setup-field audit
 
 User confirmed Vibe Filer doesn't exist (plan-only module: no repo, no

@@ -10,7 +10,7 @@ Vibe Backup protects **the Vibe appliance's state**: module databases, volumes, 
 
 ## Design pillars
 
-- The operator makes **no backup decisions** — the wizard provisions everything.
+- The operator makes **no backup decisions** — the wizard provisions everything. *(2026-12-06, owner decision: defaults stay zero-decision, but the B2 key/bucket, local/B2 targets, schedule, and local retention can be changed later in the UI, and setup can be re-run as a new Recovery Kit generation. B2 retention stays fixed at 90 days.)*
 - The passphrase is **generated, never chosen**, and backups don't start until the printed Recovery Kit is confirmed saved.
 - The health metric is **"last verified restore,"** not "last successful backup."
 - Restore **must not require the appliance to be alive** — recovery starts from a printed kit and a fresh Linux box.

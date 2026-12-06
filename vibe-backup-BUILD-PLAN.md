@@ -34,6 +34,7 @@ Four design rules follow, and every phase below serves them:
 1. **The operator makes no backup decisions.** No retention math, no schedule choice, no bucket configuration. The wizard provisions everything through the B2 API. The operator never opens the Backblaze console.
 2. **The passphrase is generated, never chosen — and activation is gated on proof it was saved.** A lost passphrase is unrecoverable data loss. This is the largest risk in the design and it is a human risk, not a software one.
 3. **The health metric is "last verified restore," not "last successful backup."** A backup that has never been restored is an untested assertion.
+   > *Note 2026-12-06 (owner decision, QUESTIONS.md):* rule 1 still sets the defaults, but after setup the operator may change the B2 key/bucket/account, switch the local and B2 targets, edit the backup time, drill day, and **local** GFS keep counts, and "start over". B2 retention stays fixed (D-3/D-5), and anything that changes the printed kit goes through a new generation and the activation gate (D-4). The locked decisions above are unchanged.
 4. **Restore must not require the appliance to be alive.** Ransomware, dead disk, and flood are the scenarios that matter. Recovery starts from a printed kit and a fresh Linux box.
 
 ---

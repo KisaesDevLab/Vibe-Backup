@@ -278,3 +278,21 @@ func asAPIErr(err error, target **apiErr) bool {
 	}
 	return false
 }
+
+// KeyRejected reports whether err is Backblaze refusing the key itself
+// (401) — as opposed to the network or the account being down.
+func KeyRejected(err error) bool {
+	var ae *apiErr
+	return asAPIErr(err, &ae) && ae.Status == 401
+}
+
+// CanProvision reports whether the authorized key can create buckets and
+// keys — what a master key must be able to do. Used to test a master key
+// without creating anything.
+func (c *Client) CanProvision() bool {
+	have := map[string]bool{}
+	for _, cp := range c.AllowedCapabilities() {
+		have[cp] = true
+	}
+	return have["writeBuckets"] && have["writeKeys"]
+}

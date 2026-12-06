@@ -35,12 +35,21 @@ type Repo struct {
 	Name string
 }
 
-// GFS retention for the LOCAL repo only (plan §5).
+// Default GFS retention for the LOCAL repo only (plan §5). Operator
+// overridable since 2026-12-06; B2 is never pruned regardless.
 const (
 	KeepDaily   = 14
 	KeepWeekly  = 8
 	KeepMonthly = 3
 )
+
+// Retention is a GFS keep policy for the local repository.
+type Retention struct {
+	Daily, Weekly, Monthly int
+}
+
+// DefaultRetention is the plan §5 policy.
+var DefaultRetention = Retention{Daily: KeepDaily, Weekly: KeepWeekly, Monthly: KeepMonthly}
 
 type Runner struct {
 	// Bin is the restic binary path.
@@ -165,14 +174,18 @@ func (r *Runner) Dump(ctx context.Context, repo Repo, snapshotID, path string, w
 // ForgetAndPrune applies GFS retention. Refuses on non-prunable repos:
 // the B2 repo is append-only by design and prune noise there would only
 // mask the real invariant.
-func (r *Runner) ForgetAndPrune(ctx context.Context, repo Repo) error {
+func (r *Runner) ForgetAndPrune(ctx context.Context, repo Repo, keep Retention) error {
 	if !repo.Prunable {
 		return fmt.Errorf("restic forget (%s): repository is append-only by design (D-3); prune is a local-repo operation only", repo.Name)
 	}
+	if keep.Daily < 1 {
+		// Never let a bad policy forget everything.
+		return fmt.Errorf("restic forget (%s): refusing a policy that keeps no daily snapshots", repo.Name)
+	}
 	return r.run(ctx, repo, nil, "forget", "--prune",
-		"--keep-daily", fmt.Sprint(KeepDaily),
-		"--keep-weekly", fmt.Sprint(KeepWeekly),
-		"--keep-monthly", fmt.Sprint(KeepMonthly))
+		"--keep-daily", fmt.Sprint(keep.Daily),
+		"--keep-weekly", fmt.Sprint(keep.Weekly),
+		"--keep-monthly", fmt.Sprint(keep.Monthly))
 }
 
 // Check verifies repository integrity. subset like "5%" bounds B2 egress

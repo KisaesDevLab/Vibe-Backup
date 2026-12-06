@@ -9,11 +9,13 @@ import (
 	"github.com/KisaesDevLab/Vibe-Backup/internal/state"
 )
 
-// Schedule runs the fixed calendar (the operator makes no schedule
-// decisions — design rule 1):
+// Schedule runs the calendar. Defaults come from the installer env; since
+// 2026-12-06 the operator may override the backup time and drill day in
+// the UI (state.json). The effective calendar is re-read on every tick,
+// so edits apply without a restart:
 //
-//   - daily backup at Cfg.BackupAt firm-local time
-//   - monthly restore drill on day Cfg.DrillDay at 03:00
+//   - daily backup at the effective backup time, firm-local
+//   - monthly restore drill on the effective day at 03:00
 //   - daily generation-rotation check (annual rollover, D-4)
 //   - B2 account health probe every 6 hours (BK-11)
 //
@@ -35,32 +37,28 @@ func (e *Engine) Schedule(ctx context.Context) {
 
 func (e *Engine) tick(ctx context.Context, now time.Time) {
 	st := e.Store.View()
-	if st.Gate != state.GateActive && ActiveGeneration(&st) == nil {
+	if ActiveGeneration(&st) == nil {
 		return // nothing runs before first activation
 	}
 	local := now.In(e.Cfg.Location)
+	sched := e.EffectiveSchedule()
 
-	// Daily backup.
-	if due, ok := parseDaily(e.Cfg.BackupAt, local); ok && local.After(due) {
-		last, has := lastAttempt(st.LastBackups)
-		if !has || last.Before(due) {
-			log.Printf("scheduler: daily backup window (%s) — running", e.Cfg.BackupAt)
-			if _, err := e.RunBackup(ctx); err != nil {
-				log.Printf("scheduler: backup failed: %v", err)
-			}
+	// Daily backup. A window that was already past when the operator
+	// changed the schedule doesn't fire — moving 01:30 to 10:00 at 14:00
+	// means tomorrow at 10:00, not "right now".
+	if backupDue(&st, sched, local) {
+		log.Printf("scheduler: daily backup window (%s) — running", sched.BackupAt)
+		if _, err := e.RunBackup(ctx); err != nil {
+			log.Printf("scheduler: backup failed: %v", err)
 		}
 	}
 
 	// Monthly drill.
-	drillDue := time.Date(local.Year(), local.Month(), e.Cfg.DrillDay, 3, 0, 0, 0, e.Cfg.Location)
-	if local.After(drillDue) {
-		last, has := lastDrillAttempt(st.LastDrills)
-		if !has || last.Before(drillDue) {
-			log.Printf("scheduler: monthly drill window — running")
-			rec := e.RunDrill(ctx)
-			if !rec.OK {
-				log.Printf("scheduler: DRILL FAILED: %s", rec.Error)
-			}
+	if drillDue(&st, sched, local) {
+		log.Printf("scheduler: monthly drill window — running")
+		rec := e.RunDrill(ctx)
+		if !rec.OK {
+			log.Printf("scheduler: DRILL FAILED: %s", rec.Error)
 		}
 	}
 
@@ -72,8 +70,8 @@ func (e *Engine) tick(ctx context.Context, now time.Time) {
 		}
 	}
 
-	// B2 health, every 6h.
-	if st.B2KeyID != "" && now.Sub(st.LastB2HealthOK) > 6*time.Hour {
+	// B2 health, every 6h — the active generation's write key.
+	if g := ActiveGeneration(&st); g.HasB2() && !g.B2Off && now.Sub(st.LastB2HealthOK) > 6*time.Hour {
 		e.CheckB2Health(ctx)
 	}
 
@@ -90,14 +88,16 @@ func (e *Engine) tick(ctx context.Context, now time.Time) {
 	e.ExpireOldPassphrases(now)
 }
 
-// CheckB2Health probes the account and stores the classification.
+// CheckB2Health probes the account with the ACTIVE generation's own write
+// key and stores the classification.
 func (e *Engine) CheckB2Health(ctx context.Context) {
 	st := e.Store.View()
 	sec := e.Store.SecretsView()
-	if st.B2KeyID == "" {
+	g := ActiveGeneration(&st)
+	if !g.HasB2() || g.B2KeyID == "" {
 		return
 	}
-	h := b2.New(e.Cfg.B2API).CheckHealth(ctx, st.B2KeyID, sec.B2AppKey)
+	h := b2.New(e.Cfg.B2API).CheckHealth(ctx, g.B2KeyID, sec.Gen(g.Number).B2AppKey)
 	e.Store.Mutate(func(st *state.State, _ *state.Secrets) error {
 		if h.OK {
 			st.LastB2HealthOK = time.Now().UTC()
@@ -115,9 +115,30 @@ func (e *Engine) CheckB2Health(ctx context.Context) {
 				"Off-site backups are failing because the firm's Backblaze account is not accepting uploads — usually an expired payment card.\n\nFix: log in at backblaze.com and update the payment method. Backups resume automatically.")
 		case "unauthorized":
 			e.Alert("b2-unauthorized", "Vibe Backup: the Backblaze key was rejected",
-				"The appliance's storage key was refused by Backblaze — it may have been revoked in the Backblaze console.\n\nOff-site backups are stopped until this is fixed; local backups continue if configured.")
+				"The appliance's storage key was refused by Backblaze — it may have been revoked in the Backblaze console.\n\nOff-site backups are stopped until this is fixed; local backups continue if configured. Fix: open the console's Backup page, Backblaze B2 section, and enter a replacement key.")
 		}
 	}
+}
+
+// backupDue: today's window has passed, it was not already past when the
+// schedule was last changed, and no attempt has been made since it opened.
+func backupDue(st *state.State, sched EffectiveSchedule, local time.Time) bool {
+	due, ok := parseDaily(sched.BackupAt, local)
+	if !ok || !local.After(due) || due.Before(sched.ChangedAt) {
+		return false
+	}
+	last, has := lastAttempt(st.LastBackups)
+	return !has || last.Before(due)
+}
+
+// drillDue: the same rule for this month's drill day at 03:00.
+func drillDue(st *state.State, sched EffectiveSchedule, local time.Time) bool {
+	due := time.Date(local.Year(), local.Month(), clampDrillDay(sched.DrillDay), 3, 0, 0, 0, local.Location())
+	if !local.After(due) || due.Before(sched.ChangedAt) {
+		return false
+	}
+	last, has := lastDrillAttempt(st.LastDrills)
+	return !has || last.Before(due)
 }
 
 func parseDaily(hhmm string, local time.Time) (time.Time, bool) {

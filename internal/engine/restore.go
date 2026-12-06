@@ -17,28 +17,72 @@ import (
 	"github.com/KisaesDevLab/Vibe-Backup/internal/snapshot"
 )
 
-// pickRepo prefers local (fast, no egress) and falls back to B2.
-func (e *Engine) pickRepo() (*resticw.Repo, error) {
-	local, remote, err := e.Repos()
+// pickRepo chooses where to READ generation n (0 = active) from: local
+// (fast, no egress) when it holds snapshots, else B2. A freshly enabled
+// local repository is empty while B2 holds the history — falling back
+// keeps restores and drills working.
+func (e *Engine) pickRepo(ctx context.Context, n int) (*resticw.Repo, []resticw.Snapshot, error) {
+	local, remote, err := e.ReadRepos(n)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if local != nil {
-		return local, nil
+	var firstErr error
+	for _, repo := range []*resticw.Repo{local, remote} {
+		if repo == nil {
+			continue
+		}
+		snaps, serr := e.Restic.Snapshots(ctx, *repo)
+		if serr != nil {
+			if firstErr == nil {
+				firstErr = serr
+			}
+			continue
+		}
+		if len(snaps) > 0 || repo == remote || remote == nil {
+			return repo, snaps, nil
+		}
 	}
-	if remote != nil {
-		return remote, nil
+	if firstErr != nil {
+		return nil, nil, firstErr
 	}
-	return nil, fmt.Errorf("no repository configured")
+	return nil, nil, fmt.Errorf("no repository configured")
 }
 
-// ListSnapshots returns restic snapshots newest-first for the browse UI (T0).
-func (e *Engine) ListSnapshots(ctx context.Context) ([]resticw.Snapshot, error) {
-	repo, err := e.pickRepo()
+// repoWithSnapshot finds the repository of generation n that holds the
+// snapshot (IDs differ between local and B2 copies of the same backup).
+func (e *Engine) repoWithSnapshot(ctx context.Context, n int, snapshotID string) (*resticw.Repo, *resticw.Snapshot, error) {
+	local, remote, err := e.ReadRepos(n)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	snaps, err := e.Restic.Snapshots(ctx, *repo)
+	var firstErr error
+	for _, repo := range []*resticw.Repo{local, remote} {
+		if repo == nil {
+			continue
+		}
+		snaps, serr := e.Restic.Snapshots(ctx, *repo)
+		if serr != nil {
+			if firstErr == nil {
+				firstErr = serr
+			}
+			continue
+		}
+		for i := range snaps {
+			if snaps[i].ID == snapshotID || snaps[i].ShortID == snapshotID {
+				return repo, &snaps[i], nil
+			}
+		}
+	}
+	if firstErr != nil {
+		return nil, nil, firstErr
+	}
+	return nil, nil, fmt.Errorf("restore: snapshot %s not found", snapshotID)
+}
+
+// ListSnapshots returns generation n's restic snapshots newest-first for
+// the browse UI (T0). n = 0 means the active generation.
+func (e *Engine) ListSnapshots(ctx context.Context, n int) ([]resticw.Snapshot, error) {
+	_, snaps, err := e.pickRepo(ctx, n)
 	if err != nil {
 		return nil, err
 	}
@@ -50,34 +94,21 @@ func (e *Engine) ListSnapshots(ctx context.Context) ([]resticw.Snapshot, error) 
 
 // RestoreFile is T0: fetch one file out of a snapshot for download.
 // path is relative to the stage root (e.g. "volumes/vibe-trc/uploads/x.pdf").
-func (e *Engine) RestoreFile(ctx context.Context, snapshotID, relPath string) ([]byte, error) {
+func (e *Engine) RestoreFile(ctx context.Context, n int, snapshotID, relPath string) ([]byte, error) {
 	if strings.Contains(relPath, "..") {
 		return nil, fmt.Errorf("restore: invalid path")
 	}
-	repo, err := e.pickRepo()
-	if err != nil {
-		return nil, err
-	}
 	// restic dump wants the path as stored; snapshots store the absolute
 	// staging path. Find it via the snapshot's recorded paths.
-	snaps, err := e.Restic.Snapshots(ctx, *repo)
+	repo, snap, err := e.repoWithSnapshot(ctx, n, snapshotID)
 	if err != nil {
 		return nil, err
 	}
-	var stored string
-	for _, s := range snaps {
-		if s.ID == snapshotID || s.ShortID == snapshotID {
-			if len(s.Paths) > 0 {
-				stored = s.Paths[0]
-			}
-			break
-		}
-	}
-	if stored == "" {
+	if len(snap.Paths) == 0 {
 		return nil, fmt.Errorf("restore: snapshot %s not found", snapshotID)
 	}
 	var buf bytes.Buffer
-	if err := e.Restic.Dump(ctx, *repo, snapshotID, stored+"/"+relPath, &buf); err != nil {
+	if err := e.Restic.Dump(ctx, *repo, snapshotID, snap.Paths[0]+"/"+relPath, &buf); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -98,8 +129,8 @@ type ModuleRestoreResult struct {
 // snapshot, run its post_restore hook, and hand back the reconciliation
 // checklist. The caller must have collected the typed module-name
 // confirmation (§6) before invoking this.
-func (e *Engine) RestoreModule(ctx context.Context, snapshotID, moduleName string) (*ModuleRestoreResult, error) {
-	repo, err := e.pickRepo()
+func (e *Engine) RestoreModule(ctx context.Context, n int, snapshotID, moduleName string) (*ModuleRestoreResult, error) {
+	repo, _, err := e.repoWithSnapshot(ctx, n, snapshotID)
 	if err != nil {
 		return nil, err
 	}

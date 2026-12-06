@@ -47,28 +47,25 @@ func (e *Engine) RunDrill(ctx context.Context) (rec state.DrillRecord) {
 		}
 	}()
 
-	// 1. Pick a repository — local preferred (no egress, plan §10.4);
-	// B2 subset-check is exercised separately below.
+	// 1. Pick a repository — local preferred (no egress, plan §10.4),
+	// falling back to B2 when local has no snapshots yet (e.g. the local
+	// target was just turned on). B2 subset-check is exercised below.
 	local, remote, rerr := e.Repos()
 	if rerr != nil {
 		err = rerr
 		return rec
 	}
-	repo := local
-	if repo == nil {
-		repo = remote
-	}
-	if repo == nil {
+	if local == nil && remote == nil {
 		err = fmt.Errorf("drill: no repository configured")
 		return rec
 	}
-
-	// 2. Restore the newest snapshot to scratch.
-	snaps, serr := e.Restic.Snapshots(ctx, *repo)
+	repo, snaps, serr := e.pickRepo(ctx, 0)
 	if serr != nil {
 		err = serr
 		return rec
 	}
+
+	// 2. Restore the newest snapshot to scratch.
 	if len(snaps) == 0 {
 		err = fmt.Errorf("drill: repository has no snapshots yet")
 		return rec

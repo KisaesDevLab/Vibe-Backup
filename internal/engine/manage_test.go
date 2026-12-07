@@ -25,6 +25,7 @@ import (
 type fakeKey struct {
 	secret, account string
 	caps            []string
+	bucketID        string // restricted to one bucket, like every key the wizard mints
 }
 
 type fakeB2 struct {
@@ -94,9 +95,14 @@ func (f *fakeB2) serve(w http.ResponseWriter, r *http.Request) {
 			errJSON(w, 401, "unauthorized")
 			return
 		}
+		allowed := map[string]any{"capabilities": k.caps}
+		if k.bucketID != "" {
+			allowed["bucketId"] = k.bucketID
+			allowed["bucketName"] = strings.TrimPrefix(k.bucketID, "id-")
+		}
 		json.NewEncoder(w).Encode(map[string]any{
 			"accountId": k.account, "authorizationToken": "tok-" + id, "apiUrl": f.srv.URL,
-			"allowed": map[string]any{"capabilities": k.caps},
+			"allowed": allowed,
 		})
 		return
 	}
@@ -104,6 +110,15 @@ func (f *fakeB2) serve(w http.ResponseWriter, r *http.Request) {
 	json.NewDecoder(r.Body).Decode(&body)
 	switch op {
 	case "b2_list_buckets":
+		// Real Backblaze: a bucket-restricted key must name its bucket.
+		if k, ok := f.keys[strings.TrimPrefix(r.Header.Get("Authorization"), "tok-")]; ok && k.bucketID != "" {
+			id, _ := body["bucketId"].(string)
+			name, _ := body["bucketName"].(string)
+			if id != k.bucketID && "id-"+name != k.bucketID {
+				errJSON(w, 401, "unauthorized")
+				return
+			}
+		}
 		var out []any
 		for name, lock := range f.locked {
 			if n, _ := body["bucketName"].(string); n != "" && n != name {
@@ -136,7 +151,8 @@ func (f *fakeB2) serve(w http.ResponseWriter, r *http.Request) {
 		for _, c := range body["capabilities"].([]any) {
 			caps = append(caps, c.(string))
 		}
-		f.keys[id] = fakeKey{secret: "S-" + id, account: body["accountId"].(string), caps: caps}
+		bid, _ := body["bucketId"].(string)
+		f.keys[id] = fakeKey{secret: "S-" + id, account: body["accountId"].(string), caps: caps, bucketID: bid}
 		json.NewEncoder(w).Encode(map[string]any{"applicationKeyId": id, "applicationKey": "S-" + id, "keyName": body["keyName"], "capabilities": caps})
 	default:
 		errJSON(w, 400, "bad_request")
@@ -883,5 +899,33 @@ func TestHealthProbeKitKeyIsWriteKey(t *testing.T) {
 	st := e.Store.View()
 	if st.LastB2HealthProblem != "unauthorized" || !st.Generations[0].KitStale {
 		t.Fatalf("one key for both: a rejected write key also stales the kit: %+v", st)
+	}
+}
+
+func (f *fakeB2) restrict(id, bucket string) {
+	f.mu.Lock()
+	k := f.keys[id]
+	k.bucketID = "id-" + bucket
+	f.keys[id] = k
+	f.mu.Unlock()
+}
+
+// Every key the wizard mints is restricted to the firm's bucket. Backblaze
+// refuses to list all buckets with such a key (401); the health probe must
+// list only its own bucket, report healthy and leave the kit alone.
+func TestHealthProbeBucketRestrictedKeyIsHealthy(t *testing.T) {
+	f := newFakeB2(t)
+	f.setBucket("firm-bkt", true)
+	f.setBucket("other-bkt", true)
+	f.addKey("K1", "s1", "acct")
+	f.restrict("K1", "firm-bkt")
+	e := mgmtEngine(t, f)
+	setupExisting(t, e, "firm-bkt", "K1", "s1")
+
+	e.CheckB2Health(context.Background())
+	st := e.Store.View()
+	if st.LastB2HealthProblem != "" || st.LastB2HealthOK.IsZero() || st.Generations[0].KitStale {
+		t.Fatalf("bucket-restricted key must read healthy with the kit untouched: problem=%q ok=%v stale=%v",
+			st.LastB2HealthProblem, st.LastB2HealthOK, st.Generations[0].KitStale)
 	}
 }

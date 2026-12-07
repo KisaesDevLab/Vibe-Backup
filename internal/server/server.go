@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,7 +67,26 @@ func (s *Server) Handler() http.Handler {
 
 	sub, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /", http.FileServerFS(sub))
-	return mux
+	return jsonOnlyPOST(mux)
+}
+
+// jsonOnlyPOST refuses a POST unless it says it carries JSON. A page on
+// another site can make a browser send a form POST (text/plain bodies can
+// be shaped into valid JSON) but cannot set Content-Type: application/json
+// without a CORS preflight, which this server never answers. The UI sends
+// the header on every call. Defence in depth: the appliance console also
+// refuses cross-site requests before proxying here.
+func jsonOnlyPOST(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			ct, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if ct != "application/json" {
+				jsonErr(w, http.StatusUnsupportedMediaType, fmt.Errorf("send this request with Content-Type: application/json"))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func jsonOut(w http.ResponseWriter, code int, v any) {
@@ -256,6 +276,8 @@ func (s *Server) handleKitPDF(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/pdf")
+	// The kit holds the master key: never let a browser or proxy keep a copy.
+	w.Header().Set("Cache-Control", "no-store, private")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=vibe-recovery-kit-gen%d.pdf", d.Generation))
 	w.Write(pdf)
 }

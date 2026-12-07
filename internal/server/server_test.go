@@ -89,12 +89,31 @@ func TestTypedConfirmationsEnforcedServerSide(t *testing.T) {
 		"/api/schedule":   `{"backupAt":"99:99","drillDay":1,"keepDaily":1}`,
 	} {
 		rr := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rr, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		s.Handler().ServeHTTP(rr, req)
 		if rr.Code != 400 {
 			t.Fatalf("%s: want 400, got %d %s", path, rr.Code, rr.Body.String())
 		}
 	}
 	if g := store.View().Generations; len(g) != 1 || g[0].B2Off {
 		t.Fatalf("refused requests must change nothing: %+v", g)
+	}
+}
+
+// A cross-site form POST (text/plain body shaped as JSON) must be refused
+// before any handler runs.
+func TestPOSTWithoutJSONContentTypeIsRefused(t *testing.T) {
+	s := &Server{}
+	for _, ct := range []string{"text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=x", ""} {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/targets/b2", strings.NewReader(`{"enabled":false,"confirm":"no off-site backups"}`))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		s.Handler().ServeHTTP(rr, req)
+		if rr.Code != 415 {
+			t.Fatalf("Content-Type %q: want 415, got %d", ct, rr.Code)
+		}
 	}
 }

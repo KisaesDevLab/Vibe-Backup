@@ -233,6 +233,22 @@ func (c *Client) ListBucketsNamed(ctx context.Context, name string) ([]Bucket, e
 	return out.Buckets, nil
 }
 
+// listBucketsVisible lists what the authorized key may see: its own bucket
+// when the key is restricted to one, otherwise every bucket.
+func (c *Client) listBucketsVisible(ctx context.Context) ([]Bucket, error) {
+	var out struct {
+		Buckets []Bucket `json:"buckets"`
+	}
+	req := map[string]any{"accountId": c.AccountID()}
+	if c.auth != nil && c.auth.Allowed.BucketID != "" {
+		req["bucketId"] = c.auth.Allowed.BucketID
+	}
+	if err := c.call(ctx, "b2_list_buckets", req, &out); err != nil {
+		return nil, err
+	}
+	return out.Buckets, nil
+}
+
 // Health classifies account state for BK-11 — a suspended account (an
 // expired card, usually) must surface differently from an upload failure.
 type Health struct {
@@ -245,7 +261,10 @@ type Health struct {
 func (c *Client) CheckHealth(ctx context.Context, keyID, key string) Health {
 	err := c.Authorize(ctx, keyID, key)
 	if err == nil {
-		if _, err = c.ListBuckets(ctx); err == nil {
+		// A key restricted to one bucket (every key the wizard mints) must
+		// name that bucket in b2_list_buckets, or Backblaze answers 401 —
+		// which read as "key rejected" on every healthy box.
+		if _, err = c.listBucketsVisible(ctx); err == nil {
 			return Health{OK: true}
 		}
 	}
@@ -254,7 +273,8 @@ func (c *Client) CheckHealth(ctx context.Context, keyID, key string) Health {
 		code := strings.ToLower(ae.Code + " " + ae.Message)
 		switch {
 		case strings.Contains(code, "suspend") || strings.Contains(code, "delinquent") ||
-			strings.Contains(code, "cap") || strings.Contains(code, "payment") || ae.Status == 403:
+			strings.Contains(code, "cap_exceeded") || strings.Contains(code, "cap exceeded") ||
+			strings.Contains(code, "payment") || ae.Status == 403:
 			return Health{Problem: "suspended", Detail: ae.Message}
 		case ae.Status == 401:
 			return Health{Problem: "unauthorized", Detail: ae.Message}

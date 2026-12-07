@@ -103,14 +103,12 @@ func (e *Engine) CheckB2Health(ctx context.Context) {
 
 	// The printed kit's restore key: a firm that deletes it in Backblaze
 	// (no key swap here) would otherwise learn only in a disaster that the
-	// paper kit can't reach B2. Only a 401 marks the kit stale — an outage
-	// or a suspended account says nothing about the key itself.
+	// paper kit can't reach B2. Only Backblaze refusing the kit key's own
+	// sign-in (401) marks the kit stale — an outage, a suspended account or
+	// a refused later call says nothing about the key itself, and a stale
+	// flag only clears by printing a new kit.
 	kitRejected := false
-	switch {
-	case gs.RestoreKeyID == "" || g.KitConfirmedAt.IsZero() || g.KitStale:
-	case gs.RestoreKeyID == g.B2KeyID:
-		kitRejected = h.Problem == "unauthorized"
-	default:
+	if gs.RestoreKeyID != "" && !g.KitConfirmedAt.IsZero() && !g.KitStale {
 		kitRejected = b2.KeyRejected(b2.New(e.Cfg.B2API).Authorize(ctx, gs.RestoreKeyID, gs.RestoreKey))
 	}
 

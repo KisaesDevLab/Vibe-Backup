@@ -14,7 +14,7 @@ NET=vb-e2e-net
 PG=vb-e2e-pg
 MOD=vb-e2e-mod
 VB=vb-e2e-backup
-PORT=4400
+PORT="${E2E_PORT:-4400}"  # override if something else holds 4400 (e.g. a WSL relay)
 API="http://localhost:$PORT/api"
 PASS=0
 
@@ -54,7 +54,9 @@ docker exec "$MOD" sh -c 'echo "workpaper-content" > /data/workpaper.txt'
 
 step "seed database with sentinel row"
 for i in $(seq 1 30); do
-  docker exec "$PG" pg_isready -U vibe >/dev/null 2>&1 && break; sleep 1
+  # Over TCP: during first-start init, postgres answers on its socket only
+  # (and before the "vibe" database exists), so a socket check passes early.
+  docker exec "$PG" pg_isready -h 127.0.0.1 -U vibe >/dev/null 2>&1 && break; sleep 1
 done
 docker exec "$PG" psql -U vibe -c "CREATE DATABASE fake_db" >/dev/null
 docker exec "$PG" psql -U vibe -d fake_db -c \
@@ -98,12 +100,12 @@ curl -fsS -X POST "$API/kit/confirm" -H 'Content-Type: application/json' \
   -d "{\"code\":\"$WORDS\",\"custodians\":[\"Pat\",\"Sam\"]}" >/dev/null || fail "confirm"
 
 step "run backup"
-OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "backup run: $OUT"
+OUT=$(curl -fsS -X POST "$API/backup/run" -H 'Content-Type: application/json' -d '{}') || fail "backup run: $OUT"
 echo "$OUT" | grep -q '"ok":true' || fail "backup not ok: $OUT"
 echo "$OUT" | grep -q 'local' || fail "local destination missing: $OUT"
 
 step "run drill — decrypt canary must pass (BK-8)"
-OUT=$(curl -fsS -X POST "$API/drill/run" -d '{}') || fail "drill run: $OUT"
+OUT=$(curl -fsS -X POST "$API/drill/run" -H 'Content-Type: application/json' -d '{}') || fail "drill run: $OUT"
 echo "$OUT" | grep -q '"ok":true' || fail "drill not ok: $OUT"
 echo "$OUT" | grep -q '"vibe-fake":"pass"' || fail "canary did not pass: $OUT"
 
@@ -140,7 +142,7 @@ CODE=$(status POST "$API/schedule" '{"backupAt":"25:61","drillDay":1,"keepDaily"
 CODE=$(status POST "$API/schedule" '{"backupAt":"22:15","drillDay":12,"keepDaily":7,"keepWeekly":4,"keepMonthly":2}')
 [ "$CODE" = "200" ] || fail "schedule save (HTTP $CODE): $(cat "$TMP/out")"
 curl -fsS "$API/status" | grep -q '"backupAt":"22:15"' || fail "schedule not in status"
-OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "backup with custom keep counts: $OUT"
+OUT=$(curl -fsS -X POST "$API/backup/run" -H 'Content-Type: application/json' -d '{}') || fail "backup with custom keep counts: $OUT"
 
 step "management: the only target can't be turned off"
 CODE=$(status POST "$API/targets/local" '{"enabled":false}')
@@ -159,7 +161,7 @@ CODE=$(status POST "$API/start-over" '{"confirm":"start over","firmName":"E2E Fi
 grep -q '"generation":2' "$TMP/out" || fail "start over did not issue generation 2: $(cat "$TMP/out")"
 
 step "while the new kit is pending, backups continue on generation 1 (D-4)"
-OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "backup with kit pending: $OUT"
+OUT=$(curl -fsS -X POST "$API/backup/run" -H 'Content-Type: application/json' -d '{}') || fail "backup with kit pending: $OUT"
 echo "$OUT" | grep -q '"ok":true' || fail "backup with kit pending not ok: $OUT"
 AFTER=$(newest 1)
 [ -n "$AFTER" ] && [ "$AFTER" != "$BEFORE" ] || fail "the pending-period backup must land in generation 1 ($BEFORE -> $AFTER)"
@@ -172,7 +174,7 @@ WORDS2=$(sed -n 's/.*"verificationCode": "\([^"]*\)".*/\1/p' "$TMP/state.json")
 [ -n "$WORDS2" ] && [ "$WORDS2" != "$WORDS" ] || fail "generation 2 needs its own activation code"
 curl -fsS -X POST "$API/kit/confirm" -H 'Content-Type: application/json' \
   -d "{\"code\":\"$WORDS2\"}" >/dev/null || fail "confirm kit 2"
-OUT=$(curl -fsS -X POST "$API/backup/run" -d '{}') || fail "gen 2 backup: $OUT"
+OUT=$(curl -fsS -X POST "$API/backup/run" -H 'Content-Type: application/json' -d '{}') || fail "gen 2 backup: $OUT"
 G2=$(curl -fsS "$API/snapshots?generation=2" | grep -o '"short_id"' | wc -l)
 [ "$G2" = "1" ] || fail "generation 2 should hold exactly one snapshot (got $G2)"
 curl -fsS "$API/status" | grep -q '"status":"retired"' || fail "generation 1 not shown retired"

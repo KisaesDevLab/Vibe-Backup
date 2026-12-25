@@ -26,6 +26,9 @@
       { "name": "VIBE_BACKUP_PG_CONTAINER", "from": "static:vibe-postgres", "doc": "The appliance's Postgres container; dumps exec inside it so tooling always matches the server version." }
     ],
     "optional": [
+      { "name": "VIBE_BACKUP_CONSOLE_KEY", "secret": true, "doc": "32 characters or more. The console adds it to each request it passes on, and nothing but the health check answers without it. Unset = the port is open to whatever can reach it." },
+      { "name": "VIBE_BACKUP_SUMMARY_KEY", "secret": true, "doc": "32 characters or more. Turns on GET /api/qms-summary for Vibe QMS on port 4001. Unset = off." },
+      { "name": "VIBE_BACKUP_SUMMARY_ADDR", "doc": "Where the summary listens. Default :4001." },
       { "name": "VIBE_BACKUP_LOCAL_REPO", "doc": "Local restic repository path (USB/NAS mount). Empty = B2 only, warned about in the console." },
       { "name": "VIBE_BACKUP_EXTRA_PATHS", "doc": "Colon-separated host paths mounted into the sidecar to capture: compose file, caddy_data, env files (build plan §3 items 2/3/4/6)." },
       { "name": "VIBE_BACKUP_APPLIANCE_MANIFEST", "doc": "Installed-modules list for the appliance-mode discovery cross-check; unset in standalone mode." },

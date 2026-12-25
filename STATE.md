@@ -1,5 +1,12 @@
 # State
 
+## 2026-12-24 — console key, and a summary for Vibe QMS
+
+Branch `feat/console-key-and-summary`. `internal/server/access.go` holds
+both. The appliance side (making the keys, sending the header) is a branch
+in Vibe-Appliance. Until that is merged and the app is re-rendered, no key
+is set and nothing changes.
+
 ## 2026-12-06 — post-setup management (owner override of design rule 1)
 
 Owner asked for B2 changes after setup (immediate need: a key was

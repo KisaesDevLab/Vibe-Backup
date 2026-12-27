@@ -1,5 +1,13 @@
 # State
 
+## 2026-12-26 — the drill waits until ParadeDB is really up
+
+The temporary database answered on its socket about 3 seconds before its
+first-time setup was over, then restarted, and the drill failed. It is now
+asked over TCP. `E2E_PG_IMAGE` runs `test/e2e/run.sh` on another image. All
+checks pass on paradedb/paradedb:0.23.2-pg16, drill and T1 restore included.
+Not tried: a BM25 index, or a real appliance.
+
 ## 2026-12-24 — console key, and a summary for Vibe QMS
 
 Branch `feat/console-key-and-summary`. `internal/server/access.go` holds

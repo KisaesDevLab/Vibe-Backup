@@ -4,6 +4,9 @@
 # decrypt canary → T0 file restore → T1 module restore.
 #
 # Usage: bash test/e2e/run.sh   (needs Docker; builds vibe-backup:dev)
+# E2E_PG_IMAGE picks the database image. Before a release, also run it with the
+# one the appliance uses (postgres in its docker-compose.yml):
+#   E2E_PG_IMAGE=paradedb/paradedb:0.23.2-pg16 bash test/e2e/run.sh
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -41,7 +44,7 @@ docker network create "$NET" >/dev/null
 docker volume create vb-e2e-data >/dev/null
 docker run -d --name "$PG" --network "$NET" \
   -e POSTGRES_USER=vibe -e POSTGRES_PASSWORD=pgpass \
-  postgres:16-alpine >/dev/null
+  "${E2E_PG_IMAGE:-postgres:16-alpine}" >/dev/null
 docker run -d --name "$MOD" --network "$NET" \
   -e FAKE_KEK=kek-value-12345 \
   -v vb-e2e-data:/data \
@@ -53,7 +56,7 @@ docker exec "$MOD" chmod +x /hooks/pre.sh /hooks/post.sh /hooks/canary.sh
 docker exec "$MOD" sh -c 'echo "workpaper-content" > /data/workpaper.txt'
 
 step "seed database with sentinel row"
-for i in $(seq 1 30); do
+for i in $(seq 1 90); do
   # Over TCP: during first-start init, postgres answers on its socket only
   # (and before the "vibe" database exists), so a socket check passes early.
   docker exec "$PG" pg_isready -h 127.0.0.1 -U vibe >/dev/null 2>&1 && break; sleep 1
@@ -116,7 +119,7 @@ echo "$OUT" | grep -q '"lastVerifiedRestore":"just now"' || fail "headline metri
 echo "$OUT" | grep -q 'off-site' || fail "local-only warning missing: $OUT"
 
 step "T0: restore a single file from the snapshot"
-SNAP=$(curl -fsS "$API/snapshots" | sed -n 's/.*"short_id":"\([^"]*\)".*/\1/p' | head -1)
+SNAP=$(curl -fsS "$API/snapshots" | sed -n 's/.*"short_id":"\([^"]*\)".*/\1/p' | sed -n 1p)
 [ -n "$SNAP" ] || fail "no snapshot id"
 curl -fsS -o test/e2e/.tmp/file "$API/restore/file?snapshot=$SNAP&path=volumes/vibe-fake/vb-e2e-data/workpaper.txt" \
   || fail "T0 restore"
@@ -148,7 +151,7 @@ step "management: the only target can't be turned off"
 CODE=$(status POST "$API/targets/local" '{"enabled":false}')
 [ "$CODE" = "400" ] || fail "turning off the only target must be refused (HTTP $CODE)"
 
-newest() { curl -fsS "$API/snapshots?generation=$1" | grep -o '"short_id":"[^"]*"' | head -1 | cut -d'"' -f4; }
+newest() { curl -fsS "$API/snapshots?generation=$1" | grep -o '"short_id":"[^"]*"' | sed -n 1p | cut -d'"' -f4; }
 # Snapshots are listed newest-first; same-day ones collapse under
 # --keep-daily, so compare the newest ID rather than counting.
 BEFORE=$(newest 1)

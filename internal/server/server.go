@@ -1,7 +1,7 @@
 // Package server is the self-contained UI + API of BK-10. In appliance
-// mode the console proxies to it (BK-10a); standalone it sits behind
-// whatever ingress the deployment uses. It performs no authentication
-// itself — never expose it directly to a network without an
+// mode the console proxies to it (BK-10a) and proves itself with a key
+// (access.go); standalone it sits behind whatever ingress the deployment
+// uses. It signs nobody in itself — never expose it directly to a network without an
 // authenticating proxy in front (documented in docs/operator-quickstart.md).
 package server
 
@@ -33,6 +33,8 @@ var staticFS embed.FS
 type Server struct {
 	Engine  *engine.Engine
 	Version string
+	// ConsoleKey, when set, is needed for everything but the health check.
+	ConsoleKey string
 
 	// busy serializes long operations: one backup/drill/restore at a time.
 	busy sync.Mutex
@@ -67,8 +69,11 @@ func (s *Server) Handler() http.Handler {
 
 	sub, _ := fs.Sub(staticFS, "static")
 	mux.Handle("GET /", http.FileServerFS(sub))
-	return jsonOnlyPOST(mux)
+	return s.guard(jsonOnlyPOST(mux))
 }
+
+// b2RetentionDays is fixed by compliance-mode Object Lock (D-3/D-5).
+const b2RetentionDays = 90
 
 // jsonOnlyPOST refuses a POST unless it says it carries JSON. A page on
 // another site can make a browser send a form POST (text/plain bodies can
@@ -144,7 +149,7 @@ func (s *Server) status() map[string]any {
 }
 
 func b2Status(st *state.State) map[string]any {
-	out := map[string]any{"configured": false, "retentionDays": 90}
+	out := map[string]any{"configured": false, "retentionDays": b2RetentionDays}
 	gen := engine.ActiveGeneration(st)
 	if gen.HasB2() {
 		out["configured"] = true

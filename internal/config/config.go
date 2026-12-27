@@ -18,6 +18,12 @@ const DefaultLocalRepo = "/var/lib/vibe-backup-local"
 type Config struct {
 	// Addr is the HTTP listen address for the API/UI.
 	Addr string
+	// ConsoleKey is what the appliance's console sends with each request.
+	// Empty = nobody is asked for it (standalone installs).
+	ConsoleKey string
+	// SummaryKey turns on the summary for Vibe QMS, on SummaryAddr.
+	SummaryKey  string
+	SummaryAddr string
 	// StateDir holds state.json, secrets, staging, and drill scratch. Must
 	// be volume-backed — losing it loses the activation gate and generation
 	// bookkeeping (recoverable from the kit, but noisy).
@@ -65,6 +71,9 @@ func FromEnv() Config {
 	}
 	cfg := Config{
 		Addr:              getenv("VIBE_BACKUP_ADDR", ":4000"),
+		ConsoleKey:        os.Getenv("VIBE_BACKUP_CONSOLE_KEY"),
+		SummaryKey:        os.Getenv("VIBE_BACKUP_SUMMARY_KEY"),
+		SummaryAddr:       getenv("VIBE_BACKUP_SUMMARY_ADDR", ":4001"),
 		StateDir:          getenv("VIBE_BACKUP_STATE_DIR", "/var/lib/vibe-backup"),
 		DockerHost:        getenv("DOCKER_HOST", "unix:///var/run/docker.sock"),
 		LocalRepoDir:      os.Getenv("VIBE_BACKUP_LOCAL_REPO"),

@@ -19,6 +19,14 @@ Open decisions for the user. Resolved items move to the bottom with their answer
   (container-inspect) and scope EXTRA_PATHS to what a non-root reader can
   see. Decide before declaring Duplicati optional.
 
+## Resolved (2026-12-24)
+
+- **Console key and summary for Vibe QMS (owner decision).** The console
+  proves itself with `VIBE_BACKUP_CONSOLE_KEY`. Unset keeps today's
+  behaviour, so either repo can be merged first. `GET /api/qms-summary`
+  has its own key and port. "Copies" means where the last good backup
+  went, not which targets are switched on.
+
 ## Resolved (2026-12-06)
 
 - **Stale-kit detection (recommendation applied).** The 6-hourly B2 health probe now

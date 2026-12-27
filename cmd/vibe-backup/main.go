@@ -85,7 +85,24 @@ func serve() error {
 
 	go e.Schedule(ctx)
 
-	s := &server.Server{Engine: e, Version: version}
+	s := &server.Server{Engine: e, Version: version, ConsoleKey: e.Cfg.ConsoleKey}
+	switch n := len(e.Cfg.ConsoleKey); {
+	case n == 0:
+		log.Print("VIBE_BACKUP_CONSOLE_KEY is not set: anything that can reach this port can use it. Keep it behind a proxy that signs people in.")
+	case n < server.MinKey:
+		log.Printf("VIBE_BACKUP_CONSOLE_KEY is shorter than %d characters, so it opens nothing. Backups still run.", server.MinKey)
+	}
+	switch n := len(e.Cfg.SummaryKey); {
+	case n >= server.MinKey:
+		// On its own: a problem with it must not stop the backups.
+		go func() {
+			if err := server.Serve(ctx, e.Cfg.SummaryAddr, s.SummaryHandler(e.Cfg.SummaryKey)); err != nil {
+				log.Printf("summary for Vibe QMS: %v", err)
+			}
+		}()
+	case n > 0:
+		log.Printf("VIBE_BACKUP_SUMMARY_KEY is shorter than %d characters, so the summary for Vibe QMS stays off.", server.MinKey)
+	}
 	log.Printf("vibe-backup %s starting (state: %s, docker: %s)", version, e.Cfg.StateDir, e.Cfg.DockerHost)
 	return server.Serve(ctx, e.Cfg.Addr, s.Handler())
 }

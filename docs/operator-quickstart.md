@@ -112,8 +112,20 @@ do not roll back with your data; the checklist is how you re-align them.
 
 ## Deployment note (IT / MSP)
 
-The backup service authenticates nobody. It must sit behind the
-appliance console's authenticated proxy (appliance mode) or your own
-authenticated ingress (standalone). Never publish port 4000 directly.
+The backup service signs nobody in. It must sit behind the appliance
+console's authenticated proxy (appliance mode) or your own authenticated
+ingress (standalone). Never publish port 4000 directly.
+
+Set `VIBE_BACKUP_CONSOLE_KEY` (32 characters or more) so that only that
+proxy gets in. The proxy adds it to every request as the header
+`X-Vibe-Console-Key`. Everything except `/api/health` and `/api/ping`
+then answers 401 without it. A shorter key opens nothing. With no key set
+the service works as before and says so in its log.
+
+`VIBE_BACKUP_SUMMARY_KEY` (32 characters or more) turns on
+`GET /api/qms-summary` on port 4001 for Vibe QMS. It has dates, counts and
+yes or no, and names nothing. That port serves nothing else. Do not publish
+it either.
+
 Docker access must go through a filtered socket proxy — see
 `docs/socket-proxy.md` for the exact allowlist.

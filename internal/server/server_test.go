@@ -12,8 +12,8 @@ import (
 	"github.com/KisaesDevLab/Vibe-Backup/internal/state"
 )
 
-// GET /api/status must never carry a secret — the server has no auth by
-// design (the appliance console's authenticated proxy is the only way in),
+// GET /api/status must never carry a secret — standalone
+// the server has no key and only the proxy in front of it signs people in,
 // so anything in it is one proxy misconfiguration from public.
 func TestStatusCarriesNoSecrets(t *testing.T) {
 	store, err := state.Open(t.TempDir())

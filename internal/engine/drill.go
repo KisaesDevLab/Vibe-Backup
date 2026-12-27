@@ -243,14 +243,17 @@ func (e *Engine) drillDatabases(ctx context.Context, stageRoot string, man *snap
 	return nil
 }
 
+// waitPostgres asks over TCP. While the image sets a new database up, it runs
+// a temporary server that answers on its socket only and is then restarted:
+// for about 3 seconds with ParadeDB, whose setup adds extensions. A restore
+// started in that window was cut off, and the drill failed.
 func (e *Engine) waitPostgres(ctx context.Context, id string) error {
 	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
-		res, err := e.Docker.Exec(ctx, id, []string{"pg_isready", "-U", "postgres"}, nil)
+		res, err := e.Docker.Exec(ctx, id, []string{"pg_isready", "-h", "127.0.0.1", "-U", "postgres"}, nil)
 		if err == nil && res.ExitCode == 0 {
-			// pg_isready can pass during the init-then-restart window;
-			// double-check with a real query.
-			res2, err2 := e.Docker.Exec(ctx, id, []string{"psql", "-U", "postgres", "-c", "SELECT 1"}, nil)
+			// Up is not yet usable: check with a real query.
+			res2, err2 := e.Docker.Exec(ctx, id, []string{"psql", "-h", "127.0.0.1", "-U", "postgres", "-c", "SELECT 1"}, nil)
 			if err2 == nil && res2.ExitCode == 0 {
 				return nil
 			}
